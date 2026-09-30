@@ -816,6 +816,7 @@
     height: 16px;
     cursor: nwse-resize;
     z-index: 101;
+    background: linear-gradient(135deg, transparent 50%, rgba(255,255,255,0.18) 50%);
   }
 
   .tray-toast {
