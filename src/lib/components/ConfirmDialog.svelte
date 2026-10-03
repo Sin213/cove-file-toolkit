@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy, onMount, tick } from "svelte";
+
   interface Props {
     title: string;
     message: string;
@@ -17,9 +19,33 @@
     onCancel,
   }: Props = $props();
 
+  let cancelButton: HTMLButtonElement | undefined = $state();
+  let confirmButton: HTMLButtonElement | undefined = $state();
+  let previouslyFocused: Element | null = null;
+
+  onMount(() => {
+    previouslyFocused = document.activeElement;
+    tick().then(() => {
+      const button = danger ? cancelButton : confirmButton;
+      if (button?.isConnected) button.focus();
+    });
+  });
+
+  onDestroy(() => {
+    const element = previouslyFocused as (Element & { focus?: () => void }) | null;
+    if (element?.isConnected && typeof element.focus === "function") element.focus();
+  });
+
   function onKey(e: KeyboardEvent) {
     if (e.key === "Escape") onCancel();
-    if (e.key === "Enter") onConfirm();
+    if (e.key === "Tab" || e.code === "Tab") {
+      e.preventDefault();
+      const focused = document.activeElement;
+      if (focused === cancelButton) confirmButton?.focus();
+      else if (focused === confirmButton) cancelButton?.focus();
+      else if (e.shiftKey) confirmButton?.focus();
+      else cancelButton?.focus();
+    }
   }
 </script>
 
@@ -27,12 +53,12 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <div class="overlay" onclick={onCancel} role="presentation">
-  <div class="dialog" onclick={(e) => e.stopPropagation()} role="dialog" tabindex="-1">
-    <div class="d-title">{title}</div>
-    <div class="d-message">{message}</div>
+  <div class="dialog" onclick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-message" tabindex="-1">
+    <div class="d-title" id="confirm-dialog-title">{title}</div>
+    <div class="d-message" id="confirm-dialog-message">{message}</div>
     <div class="d-actions">
-      <button class="btn ghost" onclick={onCancel}>Cancel</button>
-      <button class="btn" class:danger onclick={onConfirm}>{confirmLabel}</button>
+      <button bind:this={cancelButton} class="btn ghost" onclick={onCancel}>Cancel</button>
+      <button bind:this={confirmButton} class="btn" class:danger onclick={onConfirm}>{confirmLabel}</button>
     </div>
   </div>
 </div>

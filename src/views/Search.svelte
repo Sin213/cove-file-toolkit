@@ -417,6 +417,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (confirmDialog) return;
     if (e.key === "Delete" && selectedPaths.size > 0 && document.activeElement !== searchInput) {
       e.preventDefault();
       const paths = getSelectedPaths();
@@ -503,24 +504,26 @@
     }
   });
 
-  onMount(async () => {
+  onMount(() => {
     window.addEventListener("keydown", onKey);
 
-    // Reconcile with the backend's authoritative scan state. Handles the
-    // case where the user switched away during indexing and the complete
-    // event was missed, or where the index finished before the listener
-    // was wired up.
-    await syncIndexScanState();
+    (async () => {
+      // Reconcile with the backend's authoritative scan state. Handles the
+      // case where the user switched away during indexing and the complete
+      // event was missed, or where the index finished before the listener
+      // was wired up.
+      await syncIndexScanState();
 
-    // If the index already has data (e.g. cache was loaded at boot, or another
-    // tab triggered a scan), surface results immediately.
-    if ((idx.stats?.total ?? 0) > 0 && results.length === 0) {
-      doSearch();
-    } else {
-      // Try to refresh stats in case backend has data we don't know about.
-      await refreshIndexStats();
-      if ((idx.stats?.total ?? 0) > 0) doSearch();
-    }
+      // If the index already has data (e.g. cache was loaded at boot, or another
+      // tab triggered a scan), surface results immediately.
+      if ((idx.stats?.total ?? 0) > 0 && results.length === 0) {
+        doSearch();
+      } else {
+        // Try to refresh stats in case backend has data we don't know about.
+        await refreshIndexStats();
+        if ((idx.stats?.total ?? 0) > 0) doSearch();
+      }
+    })();
 
     return () => window.removeEventListener("keydown", onKey);
   });
