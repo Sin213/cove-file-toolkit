@@ -2,6 +2,7 @@
 
 mod cache;
 mod diskusage;
+mod fileops;
 mod index;
 mod ipc;
 mod jobs;

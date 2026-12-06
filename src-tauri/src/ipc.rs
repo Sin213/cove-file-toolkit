@@ -1453,11 +1453,132 @@ pub async fn delete_permanently(paths: Vec<String>) -> Result<(), String> {
 
 #[command]
 pub async fn rename_path(from: String, to: String) -> Result<(), String> {
-    let dest = Path::new(&to);
-    if dest.exists() {
-        return Err(format!("Destination already exists: {}", to));
+    rename_path_inner(&from, &to, || {})
+}
+
+fn rename_path_inner(from: &str, to: &str, before_publish: impl FnOnce()) -> Result<(), String> {
+    rename_path_with(
+        from,
+        to,
+        before_publish,
+        crate::fileops::atomic_rename_no_replace,
+    )
+}
+
+fn rename_path_with(
+    from: &str,
+    to: &str,
+    before_publish: impl FnOnce(),
+    publish: impl FnOnce(&Path, &Path) -> Result<(), crate::fileops::AtomicRenameError>,
+) -> Result<(), String> {
+    before_publish();
+    publish(Path::new(from), Path::new(to)).map_err(|e| match e {
+        crate::fileops::AtomicRenameError::DestinationExists => {
+            format!("Destination already exists: {}", to)
+        }
+        other => format!("Rename failed: {}", other),
+    })
+}
+
+#[cfg(test)]
+mod rename_path_tests {
+    use super::rename_path_inner;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("cove_single_rename_{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("src"), b"S").unwrap();
+            Self(dir)
+        }
+
+        fn rename(&self, before_publish: impl FnOnce()) -> Result<(), String> {
+            rename_path_inner(
+                self.0.join("src").to_str().unwrap(),
+                self.0.join("dst").to_str().unwrap(),
+                before_publish,
+            )
+        }
+
+        fn assert_refused(&self, result: Result<(), String>) {
+            assert_eq!(
+                result,
+                Err(format!(
+                    "Destination already exists: {}",
+                    self.0.join("dst").display()
+                ))
+            );
+            assert_eq!(fs::read(self.0.join("src")).unwrap(), b"S");
+            assert_eq!(fs::read_dir(&self.0).unwrap().count(), 2);
+        }
     }
-    std::fs::rename(&from, &to).map_err(|e| format!("Rename failed: {}", e))
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tk03a_c1_single_preserves_dangling_destination() {
+        let f = Fixture::new();
+        let dst = f.0.join("dst");
+        std::os::unix::fs::symlink("missing-target", &dst).unwrap();
+        let result = f.rename(|| {});
+        eprintln!("C1 initial source=S; initial destination link=missing-target; result={result:?}; source={:?}; destination bytes={:?}; destination link={:?}", fs::read(f.0.join("src")), fs::read(&dst), fs::read_link(&dst));
+        f.assert_refused(result);
+        assert_eq!(fs::read_link(&dst).unwrap(), Path::new("missing-target"));
+    }
+
+    #[test]
+    fn tk03a_c2_single_preserves_late_file_destination() {
+        let f = Fixture::new();
+        let dst = f.0.join("dst");
+        let result = f.rename(|| fs::write(&dst, b"D").unwrap());
+        eprintln!("C2 initial source=S; hook destination=D; result={result:?}; source={:?}; destination={:?}", fs::read(f.0.join("src")), fs::read(&dst));
+        f.assert_refused(result);
+        assert_eq!(fs::read(&dst).unwrap(), b"D");
+    }
+
+    fn assert_publication_refusal(error: crate::fileops::AtomicRenameError) {
+        let f = Fixture::new();
+        let expected = format!("Rename failed: {}", error);
+        let mut attempted = false;
+        let result = super::rename_path_with(
+            f.0.join("src").to_str().unwrap(),
+            f.0.join("dst").to_str().unwrap(),
+            || {},
+            |src, dst| {
+                attempted = true;
+                assert_eq!(fs::read(src).unwrap(), b"S");
+                assert!(!crate::fileops::entry_occupied(dst).unwrap());
+                Err(error)
+            },
+        );
+        assert!(attempted);
+        assert_eq!(result, Err(expected));
+        assert_eq!(fs::read(f.0.join("src")).unwrap(), b"S");
+        assert!(!crate::fileops::entry_occupied(&f.0.join("dst")).unwrap());
+        assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn tk03a_single_unsupported_has_no_fallback() {
+        assert_publication_refusal(crate::fileops::AtomicRenameError::Unsupported);
+    }
+
+    #[test]
+    fn tk03a_single_cross_device_has_no_fallback() {
+        assert_publication_refusal(crate::fileops::AtomicRenameError::CrossDevice);
+    }
 }
 
 #[command]
