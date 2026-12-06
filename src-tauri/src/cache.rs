@@ -1,7 +1,8 @@
 use crate::index::{FileIndex, RootMeta};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Bumped any time the on-disk shape of the cache changes. Loads from a
@@ -54,6 +55,16 @@ struct CacheEntry {
     r: String,
 }
 
+#[derive(Serialize)]
+struct CacheEntryRef<'a> {
+    p: &'a str,
+    n: &'a str,
+    s: u64,
+    m: i64,
+    d: bool,
+    r: &'a str,
+}
+
 fn cache_dir() -> Option<PathBuf> {
     if crate::portable::is_portable() {
         Some(crate::portable::portable_data_dir("cove-file-toolkit").join("cache"))
@@ -62,12 +73,41 @@ fn cache_dir() -> Option<PathBuf> {
     }
 }
 
-fn cache_data_path() -> Option<PathBuf> {
-    cache_dir().map(|d| d.join("index_cache.json"))
+fn cache_data_path_in(dir: &Path) -> PathBuf {
+    dir.join("index_cache.json")
 }
 
-fn cache_info_path() -> Option<PathBuf> {
-    cache_dir().map(|d| d.join("index_cache_info.json"))
+fn cache_info_path_in(dir: &Path) -> PathBuf {
+    dir.join("index_cache_info.json")
+}
+
+pub fn cache_exists_in_dir(dir: &Path) -> bool {
+    cache_data_path_in(dir).is_file() || cache_info_path_in(dir).is_file()
+}
+
+pub fn cache_exists() -> bool {
+    cache_dir().is_some_and(|d| cache_exists_in_dir(&d))
+}
+
+fn replace_file_from_temp(tmp_path: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(tmp_path, target).map_err(|e| {
+            let _ = std::fs::remove_file(tmp_path);
+            format!("Commit cache file: {e}")
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::rename(tmp_path, target).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(target);
+        std::fs::rename(tmp_path, target).map_err(|e| {
+            let _ = std::fs::remove_file(tmp_path);
+            format!("Commit cache file: {e}")
+        })
+    }
 }
 
 fn now_epoch() -> i64 {
@@ -77,35 +117,80 @@ fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+/// Timestamp policy for persisted cache writes.
+#[derive(Clone, Copy, Debug)]
+pub enum CacheTimestamp {
+    /// Stamp with the current wall-clock time (used after a full scan).
+    Now,
+    /// Preserve the prior scan timestamp (falling back to existing on-disk
+    /// metadata or `Now` only when no positive timestamp is known).
+    Preserve(Option<i64>),
+}
+
 /// Save the full FileIndex (entries + root metadata) to disk.
 pub fn save_cache(index: &FileIndex) -> Result<(), String> {
-    let data_path = cache_data_path().ok_or("Cannot determine cache directory")?;
-    let info_path = cache_info_path().ok_or("Cannot determine cache directory")?;
+    let dir = cache_dir().ok_or("Cannot determine cache directory")?;
+    save_cache_in_dir(&dir, index, CacheTimestamp::Now)
+}
 
-    if let Some(parent) = data_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create cache dir: {e}"))?;
+/// Save the full FileIndex while preserving the prior scan timestamp (used by
+/// incremental removals so "last indexed" does not claim a full scan just ran).
+pub fn save_cache_preserving_timestamp(
+    index: &FileIndex,
+    prior_timestamp: Option<i64>,
+) -> Result<(), String> {
+    let dir = cache_dir().ok_or("Cannot determine cache directory")?;
+    save_cache_in_dir(&dir, index, CacheTimestamp::Preserve(prior_timestamp))
+}
+
+pub fn save_cache_in_dir(
+    dir: &Path,
+    index: &FileIndex,
+    timestamp_policy: CacheTimestamp,
+) -> Result<(), String> {
+    let data_path = cache_data_path_in(dir);
+    let info_path = cache_info_path_in(dir);
+
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot create cache dir: {e}"))?;
+
+    let tmp_suffix = uuid::Uuid::new_v4();
+    let data_tmp = dir.join(format!("index_cache.{tmp_suffix}.tmp"));
+    let info_tmp = dir.join(format!("index_cache_info.{tmp_suffix}.tmp"));
+
+    // Stream entries directly into a buffered writer without cloning every
+    // entry's strings into an intermediate Vec<CacheEntry> + String.
+    let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    {
+        let file = std::fs::File::create(&data_tmp).map_err(|e| format!("Write cache: {e}"))?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let write_result = (|| -> std::io::Result<()> {
+            writer.write_all(b"[")?;
+            for i in 0..index.len() {
+                if i > 0 {
+                    writer.write_all(b",")?;
+                }
+                let root_id = index.get_root_id(i).unwrap_or("");
+                *counts.entry(root_id.to_string()).or_insert(0) += 1;
+                let entry = CacheEntryRef {
+                    p: index.get_parent(i).unwrap_or(""),
+                    n: index.get_name(i).unwrap_or(""),
+                    s: index.size[i],
+                    m: index.mtime[i],
+                    d: index.is_dir(i),
+                    r: root_id,
+                };
+                serde_json::to_writer(&mut writer, &entry).map_err(std::io::Error::other)?;
+            }
+            writer.write_all(b"]")?;
+            writer.flush()
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&data_tmp);
+            return Err(format!("Write cache: {e}"));
+        }
     }
+    replace_file_from_temp(&data_tmp, &data_path)?;
 
-    let entries: Vec<CacheEntry> = (0..index.len())
-        .map(|i| CacheEntry {
-            p: index.get_parent(i).unwrap_or("").to_string(),
-            n: index.get_name(i).unwrap_or("").to_string(),
-            s: index.size[i],
-            m: index.mtime[i],
-            d: index.is_dir(i),
-            r: index.get_root_id(i).unwrap_or("").to_string(),
-        })
-        .collect();
-
-    let json = serde_json::to_string(&entries).map_err(|e| format!("Serialize error: {e}"))?;
-    std::fs::write(&data_path, json).map_err(|e| format!("Write cache: {e}"))?;
-
-    // Per-root tallies for the info file.
-    let mut counts: std::collections::HashMap<String, u64> =
-        std::collections::HashMap::new();
-    for e in &entries {
-        *counts.entry(e.r.clone()).or_insert(0) += 1;
-    }
     let root_meta: Vec<CachedRootMeta> = index
         .roots
         .values()
@@ -120,17 +205,29 @@ pub fn save_cache(index: &FileIndex) -> Result<(), String> {
     let canonical_roots: Vec<String> =
         root_meta.iter().map(|r| r.canonical_path.clone()).collect();
     let primary = canonical_roots.first().cloned().unwrap_or_default();
+    let timestamp = match timestamp_policy {
+        CacheTimestamp::Now => now_epoch(),
+        CacheTimestamp::Preserve(Some(ts)) if ts > 0 => ts,
+        CacheTimestamp::Preserve(_) => get_cache_info_in_dir(dir)
+            .map(|i| i.timestamp)
+            .filter(|&t| t > 0)
+            .unwrap_or_else(now_epoch),
+    };
     let info = CacheInfo {
         schema_version: CACHE_SCHEMA_VERSION,
         root: primary,
-        timestamp: now_epoch(),
-        entry_count: entries.len(),
+        timestamp,
+        entry_count: index.len(),
         roots: canonical_roots,
         root_meta,
     };
     let info_json =
         serde_json::to_string_pretty(&info).map_err(|e| format!("Serialize info: {e}"))?;
-    std::fs::write(&info_path, info_json).map_err(|e| format!("Write info: {e}"))?;
+    if let Err(e) = std::fs::write(&info_tmp, info_json) {
+        let _ = std::fs::remove_file(&info_tmp);
+        return Err(format!("Write info: {e}"));
+    }
+    replace_file_from_temp(&info_tmp, &info_path)?;
 
     Ok(())
 }
@@ -142,8 +239,16 @@ pub fn save_cache(index: &FileIndex) -> Result<(), String> {
 pub fn load_cache(
     enabled_root_ids: Option<&HashSet<String>>,
 ) -> Result<(CacheInfo, FileIndex), String> {
-    let data_path = cache_data_path().ok_or("No cache directory")?;
-    let info_path = cache_info_path().ok_or("No cache directory")?;
+    let dir = cache_dir().ok_or("No cache directory")?;
+    load_cache_in_dir(&dir, enabled_root_ids)
+}
+
+pub fn load_cache_in_dir(
+    dir: &Path,
+    enabled_root_ids: Option<&HashSet<String>>,
+) -> Result<(CacheInfo, FileIndex), String> {
+    let data_path = cache_data_path_in(dir);
+    let info_path = cache_info_path_in(dir);
 
     let info_json =
         std::fs::read_to_string(&info_path).map_err(|_| "No cached index".to_string())?;
@@ -268,8 +373,8 @@ pub fn load_cache(
     Ok((info, index))
 }
 
-pub fn get_cache_info() -> Option<CacheInfo> {
-    let path = cache_info_path()?;
+pub fn get_cache_info_in_dir(dir: &Path) -> Option<CacheInfo> {
+    let path = cache_info_path_in(dir);
     let json = std::fs::read_to_string(path).ok()?;
     let mut info: CacheInfo = serde_json::from_str(&json).ok()?;
     if info.roots.is_empty() && !info.root.is_empty() {
@@ -278,16 +383,26 @@ pub fn get_cache_info() -> Option<CacheInfo> {
     Some(info)
 }
 
-pub fn clear_cache() -> Result<(), String> {
-    if let Some(p) = cache_data_path() {
-        if p.exists() {
-            let _ = std::fs::remove_file(&p);
-        }
+pub fn get_cache_info() -> Option<CacheInfo> {
+    let dir = cache_dir()?;
+    get_cache_info_in_dir(&dir)
+}
+
+pub fn clear_cache_in_dir(dir: &Path) -> Result<(), String> {
+    let data = cache_data_path_in(dir);
+    if data.exists() {
+        let _ = std::fs::remove_file(&data);
     }
-    if let Some(p) = cache_info_path() {
-        if p.exists() {
-            let _ = std::fs::remove_file(&p);
-        }
+    let info = cache_info_path_in(dir);
+    if info.exists() {
+        let _ = std::fs::remove_file(&info);
+    }
+    Ok(())
+}
+
+pub fn clear_cache() -> Result<(), String> {
+    if let Some(d) = cache_dir() {
+        clear_cache_in_dir(&d)?;
     }
     Ok(())
 }

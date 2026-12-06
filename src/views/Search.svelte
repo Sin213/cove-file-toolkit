@@ -77,6 +77,10 @@
   let lastClickedIndex = $state(-1);
 
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
+  let resultsGen = 0;
+  let resetInFlight = false;
+  let loadingMore = false;
   let searchInput: HTMLInputElement | undefined = $state();
 
   let ctxMenu = $state<{ x: number; y: number; item: FileItem } | null>(null);
@@ -117,9 +121,43 @@
     return v;
   }
 
+  function invalidateSearchState() {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchSeq++;
+    resultsGen = 0;
+    resetInFlight = false;
+    loadingMore = false;
+  }
+
   async function doSearch(reset = true) {
-    if (idx.status !== "ready" && (idx.stats?.total ?? 0) === 0) return;
+    if (!reset && (resetInFlight || loadingMore || resultsGen === 0)) return;
+    if (reset && searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    const seq = ++searchSeq;
+    const baseGen = resultsGen;
+    if (idx.status !== "ready" && (idx.stats?.total ?? 0) === 0) {
+      if (reset) {
+        resultsGen = 0;
+        resetInFlight = false;
+        loadingMore = false;
+        results = [];
+        totalResults = 0;
+        currentPage = 0;
+        activeIndex = -1;
+        clearSelection();
+      }
+      return;
+    }
+    const targetPage = reset ? 0 : currentPage + 1;
     if (reset) {
+      resultsGen = 0;
+      resetInFlight = true;
+      loadingMore = false;
       currentPage = 0;
       activeIndex = -1;
       // A reset replaces the results array, so any prior selection now
@@ -129,20 +167,43 @@
       // Pagination (reset=false, via onLoadMore) preserves selection
       // because it only appends to the existing list.
       clearSelection();
+    } else {
+      loadingMore = true;
     }
+    const reqQuery = query;
+    const reqFilters = buildFilters();
+    const reqSort = { field: sortField, ascending: sortAsc };
     try {
       const res = await search(
-        query,
-        buildFilters(),
-        { field: sortField, ascending: sortAsc },
-        currentPage,
+        reqQuery,
+        reqFilters,
+        reqSort,
+        targetPage,
         PAGE_SIZE,
       );
-      if (reset) results = res.items;
-      else results = [...results, ...res.items];
+      if (seq !== searchSeq) return;
+      if (reset) {
+        results = res.items;
+        currentPage = res.page;
+        resultsGen = seq;
+        activeIndex = -1;
+        clearSelection();
+      } else {
+        if (resultsGen !== baseGen) return;
+        results = [...results, ...res.items];
+        currentPage = res.page;
+      }
       totalResults = res.total;
     } catch (e) {
+      if (seq !== searchSeq) return;
       console.error("search error:", e);
+    } finally {
+      if (reset && seq === searchSeq) {
+        resetInFlight = false;
+      }
+      if (!reset && seq === searchSeq) {
+        loadingMore = false;
+      }
     }
   }
 
@@ -161,7 +222,7 @@
   }
 
   function onLoadMore() {
-    currentPage++;
+    if (resetInFlight || loadingMore || resultsGen === 0 || results.length >= totalResults) return;
     doSearch(false);
   }
 
@@ -495,6 +556,7 @@
         onCacheChange();
         if (results.length === 0) doSearch();
       } else if (cur === "idle" && prev !== "idle") {
+        invalidateSearchState();
         results = [];
         totalResults = 0;
         currentPage = 0;
@@ -525,7 +587,10 @@
       }
     })();
 
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      invalidateSearchState();
+    };
   });
 
   // Status bar derived values
@@ -564,6 +629,34 @@
     return [...selectedPaths];
   }
 
+  async function runConfirmedMutation(op: () => Promise<void>) {
+    confirmDialog = null;
+    let opError: unknown = null;
+    try {
+      await op();
+    } catch (e) {
+      opError = e;
+    }
+    invalidateSearchState();
+    try {
+      await refreshIndexStats();
+    } catch (e) {
+      console.error("index stats refresh error:", e);
+    }
+    await doSearch(true);
+    if (opError !== null) {
+      confirmDialog = {
+        title: "Error",
+        message: String(opError),
+        confirmLabel: "OK",
+        danger: false,
+        onConfirm: () => {
+          confirmDialog = null;
+        },
+      };
+    }
+  }
+
   function handleTrash(paths: string[]) {
     const count = paths.length;
     confirmDialog = {
@@ -571,17 +664,7 @@
       message: `Move ${count} item${count > 1 ? "s" : ""} to system trash?`,
       confirmLabel: "Move to Trash",
       danger: true,
-      onConfirm: async () => {
-        confirmDialog = null;
-        try {
-          await moveToTrash(paths);
-          for (const p of paths) selectedPaths.delete(p);
-          selectedPaths = new Set(selectedPaths);
-          doSearch();
-        } catch (e) {
-          confirmDialog = { title: "Error", message: String(e), confirmLabel: "OK", danger: false, onConfirm: () => { confirmDialog = null; } };
-        }
-      },
+      onConfirm: () => runConfirmedMutation(() => moveToTrash(paths)),
     };
   }
 
@@ -592,17 +675,7 @@
       message: `Permanently delete ${count} item${count > 1 ? "s" : ""}? This cannot be undone.`,
       confirmLabel: "Delete Permanently",
       danger: true,
-      onConfirm: async () => {
-        confirmDialog = null;
-        try {
-          await deletePermanently(paths);
-          for (const p of paths) selectedPaths.delete(p);
-          selectedPaths = new Set(selectedPaths);
-          doSearch();
-        } catch (e) {
-          confirmDialog = { title: "Error", message: String(e), confirmLabel: "OK", danger: false, onConfirm: () => { confirmDialog = null; } };
-        }
-      },
+      onConfirm: () => runConfirmedMutation(() => deletePermanently(paths)),
     };
   }
 
