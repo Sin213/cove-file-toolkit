@@ -1588,18 +1588,8 @@ pub async fn copy_paths(srcs: Vec<String>, dest_dir: String) -> Result<(), Strin
         return Err(format!("Destination is not a directory: {}", dest_dir));
     }
     for src in &srcs {
-        let src_path = Path::new(src);
-        let name = src_path
-            .file_name()
-            .ok_or_else(|| format!("Cannot determine filename for '{}'", src))?;
-        let mut target = dest.join(name);
-        target = resolve_collision(target);
-        if src_path.is_dir() {
-            copy_dir_recursive(src_path, &target)?;
-        } else {
-            std::fs::copy(src_path, &target)
-                .map_err(|e| format!("Copy failed for '{}': {}", src, e))?;
-        }
+        crate::fileops::copy_into(Path::new(src), dest)
+            .map_err(|e| format!("Copy failed for '{}': {}", src, e))?;
     }
     Ok(())
 }
@@ -1610,78 +1600,14 @@ pub async fn move_paths(srcs: Vec<String>, dest_dir: String) -> Result<(), Strin
     if !dest.is_dir() {
         return Err(format!("Destination is not a directory: {}", dest_dir));
     }
-    let dest_canon = dunce::canonicalize(dest).ok();
     for src in &srcs {
-        let src_path = Path::new(src);
-        let name = src_path
-            .file_name()
-            .ok_or_else(|| format!("Cannot determine filename for '{}'", src))?;
-        // Same-folder move is a no-op. Without this, the would-be target
-        // already exists (it's the source itself), resolve_collision picks
-        // "name (copy).ext", and the rename silently changes the filename.
-        let src_parent_canon = src_path.parent().and_then(|p| dunce::canonicalize(p).ok());
-        if dest_canon.is_some() && src_parent_canon == dest_canon {
-            continue;
-        }
-        let mut target = dest.join(name);
-        target = resolve_collision(target);
-        match std::fs::rename(src_path, &target) {
-            Ok(()) => {}
-            Err(e) if is_cross_device(&e) => {
-                if src_path.is_dir() {
-                    copy_dir_recursive(src_path, &target)?;
-                    std::fs::remove_dir_all(src_path)
-                        .map_err(|e| format!("Remove after cross-device copy failed: {}", e))?;
-                } else {
-                    std::fs::copy(src_path, &target)
-                        .map_err(|e| format!("Cross-device copy failed: {}", e))?;
-                    std::fs::remove_file(src_path)
-                        .map_err(|e| format!("Remove after cross-device copy failed: {}", e))?;
-                }
-            }
-            Err(e) => return Err(format!("Move failed for '{}': {}", src, e)),
-        }
+        crate::fileops::move_into(Path::new(src), dest)
+            .map_err(|e| format!("Move failed for '{}': {}", src, e))?;
     }
     Ok(())
 }
 
-fn is_cross_device(e: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    { e.raw_os_error() == Some(libc::EXDEV) }
-    #[cfg(windows)]
-    { e.raw_os_error() == Some(17) } // ERROR_NOT_SAME_DEVICE
-    #[cfg(not(any(unix, windows)))]
-    { false }
-}
-
-fn resolve_collision(mut target: std::path::PathBuf) -> std::path::PathBuf {
-    if !target.exists() {
-        return target;
-    }
-    let stem = target
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    let ext = target
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    let parent = target.parent().unwrap().to_path_buf();
-    let first = parent.join(format!("{} (copy){}", stem, ext));
-    if !first.exists() {
-        return first;
-    }
-    for i in 2..1000 {
-        let candidate = parent.join(format!("{} (copy {}){}", stem, i, ext));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    target.set_file_name(format!("{}_dup{}", stem, ext));
-    target
-}
-
+#[cfg(target_os = "linux")]
 fn check_not_descendant(src: &Path, dst: &Path) -> Result<(), String> {
     let src_canon = dunce::canonicalize(src)
         .unwrap_or_else(|_| src.to_path_buf());
@@ -1696,6 +1622,7 @@ fn check_not_descendant(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     check_not_descendant(src, dst)?;
     std::fs::create_dir_all(dst)
@@ -1713,6 +1640,125 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("cove_transfer_{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn run_copy(&self) -> Result<(), String> {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(copy_paths(
+                    vec![self.0.join("src/item.txt").to_str().unwrap().into()],
+                    self.0.join("dst").to_str().unwrap().into(),
+                ))
+        }
+        fn setup(&self) {
+            fs::create_dir(self.0.join("src")).unwrap();
+            fs::create_dir(self.0.join("dst")).unwrap();
+            fs::write(self.0.join("src/item.txt"), b"SOURCE").unwrap();
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tk03b_copy_preserves_dangling_destination() {
+        let f = Fixture::new();
+        f.setup();
+        let target = f.0.join("dst/item.txt");
+        std::os::unix::fs::symlink("missing", &target).unwrap();
+        f.run_copy().unwrap();
+        assert!(
+            !f.0.join("dst/missing").exists(),
+            "must not write through a dangling destination link"
+        );
+        assert_eq!(fs::read_link(&target).unwrap(), Path::new("missing"));
+        assert_eq!(
+            fs::read(f.0.join("dst/item (copy).txt")).unwrap(),
+            b"SOURCE"
+        );
+        assert_eq!(fs::read(f.0.join("src/item.txt")).unwrap(), b"SOURCE");
+        assert_eq!(fs::read_dir(f.0.join("dst")).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn tk03b_copy_exhaustion_preserves_unreserved_dup() {
+        let f = Fixture::new();
+        f.setup();
+        let dst = f.0.join("dst");
+        fs::write(dst.join("item.txt"), b"KEEP").unwrap();
+        fs::write(dst.join("item (copy).txt"), b"KEEP").unwrap();
+        for i in 2..=999 {
+            fs::write(dst.join(format!("item (copy {i}).txt")), b"KEEP").unwrap();
+        }
+        fs::write(dst.join("item_dup.txt"), b"UNRELATED").unwrap();
+        let result = f.run_copy();
+        assert_eq!(fs::read(dst.join("item_dup.txt")).unwrap(), b"UNRELATED");
+        assert!(result.unwrap_err().contains("exhausted"));
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1001);
+        assert_eq!(fs::read(f.0.join("src/item.txt")).unwrap(), b"SOURCE");
+    }
+
+    #[test]
+    fn tk03b_mixed_batch_copy_and_move_preserve_earlier_items_and_error_format() {
+        let f = Fixture::new();
+        f.setup();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let src_ok = f.0.join("src/item.txt");
+        let src_missing = f.0.join("src/missing.txt");
+        let dst = f.0.join("dst");
+        fs::write(dst.join("item.txt"), b"EXISTING").unwrap();
+
+        let copy_err = rt
+            .block_on(copy_paths(
+                vec![
+                    src_ok.to_str().unwrap().into(),
+                    src_missing.to_str().unwrap().into(),
+                ],
+                dst.to_str().unwrap().into(),
+            ))
+            .unwrap_err();
+        assert!(copy_err.starts_with(&format!("Copy failed for '{}': ", src_missing.display())));
+        assert_eq!(fs::read(dst.join("item.txt")).unwrap(), b"EXISTING");
+        assert_eq!(fs::read(dst.join("item (copy).txt")).unwrap(), b"SOURCE");
+
+        let move_ok = f.0.join("src/mover.txt");
+        fs::write(&move_ok, b"MOVED").unwrap();
+        let move_err = rt
+            .block_on(move_paths(
+                vec![
+                    move_ok.to_str().unwrap().into(),
+                    src_missing.to_str().unwrap().into(),
+                ],
+                dst.to_str().unwrap().into(),
+            ))
+            .unwrap_err();
+        let prefix = format!("Move failed for '{}': ", src_missing.display());
+        assert!(move_err.starts_with(&prefix), "got: {move_err}");
+        assert!(
+            !move_err[prefix.len()..].contains("Move failed for"),
+            "duplicate prefix in: {move_err}"
+        );
+        assert!(!move_ok.exists());
+        assert_eq!(fs::read(dst.join("mover.txt")).unwrap(), b"MOVED");
+    }
 }
 
 // keep IndexRootRuntime referenced so the public type is exported.
