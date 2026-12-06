@@ -12,6 +12,7 @@
     setAllRenameChecked,
     setRenameFiles,
   } from "../lib/selection.svelte";
+  import { refreshIndexStats } from "../lib/scanStore.svelte";
 
   interface Props {
     files: Array<{ name: string; path: string }>;
@@ -179,6 +180,7 @@
     } catch (e) {
       statusMessage = `Error: ${e}`;
     } finally {
+      await refreshIndexStats().catch(() => {});
       applying = false;
     }
   }
@@ -191,6 +193,8 @@
       canUndo = false;
     } catch (e) {
       statusMessage = `Undo error: ${e}`;
+    } finally {
+      await refreshIndexStats().catch(() => {});
     }
   }
 

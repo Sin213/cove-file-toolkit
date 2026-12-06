@@ -1003,10 +1003,83 @@ impl CopyStage {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CopyOutcome {
+    pub published: Option<PathBuf>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) enum MoveSourceOutcome {
+    /// Source was not removed (same-folder no-op, failed before removal,
+    /// cross-device Pass 1 retention, or Windows fail-closed).
+    Unchanged,
+    /// Source was completely moved/removed (same-device atomic rename or
+    /// cross-device Pass 2 completed).
+    RemovedAll,
+    /// Cross-device Pass 2 removed these exact entries `(path, is_dir)` before
+    /// failing; remaining source entries were retained.
+    PartiallyRemoved(Vec<(PathBuf, bool)>),
+}
+
+#[derive(Debug)]
+pub(crate) struct MoveOutcome {
+    /// Actual published destination path on disk (`None` on same-folder no-op
+    /// or publication failure).
+    pub published: Option<PathBuf>,
+    pub source_outcome: MoveSourceOutcome,
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
 pub(crate) fn copy_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     copy_into_with(src, dest_dir, atomic_rename_no_replace)
 }
 
+pub(crate) fn copy_into_outcome(src: &Path, dest_dir: &Path) -> CopyOutcome {
+    match copy_into_with_manifest_outcome(
+        src,
+        dest_dir,
+        atomic_rename_no_replace,
+        |_| {},
+        |_| {},
+    ) {
+        Ok((path, _)) => CopyOutcome {
+            published: Some(path),
+            error: None,
+        },
+        Err((published, err)) => CopyOutcome {
+            published,
+            error: Some(err),
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn copy_into_outcome_with_during_copy(
+    src: &Path,
+    dest_dir: &Path,
+    during_copy_file: impl FnMut(&Path),
+) -> CopyOutcome {
+    match copy_into_with_manifest_outcome(
+        src,
+        dest_dir,
+        atomic_rename_no_replace,
+        |_| {},
+        during_copy_file,
+    ) {
+        Ok((path, _)) => CopyOutcome {
+            published: Some(path),
+            error: None,
+        },
+        Err((published, err)) => CopyOutcome {
+            published,
+            error: Some(err),
+        },
+    }
+}
+
+#[cfg(test)]
 fn copy_into_with(
     src: &Path,
     dest_dir: &Path,
@@ -1015,19 +1088,38 @@ fn copy_into_with(
     copy_into_with_manifest(src, dest_dir, publish, |_| {}, |_| {}).map(|(path, _)| path)
 }
 
+#[cfg(test)]
 fn copy_into_with_manifest(
+    src: &Path,
+    dest_dir: &Path,
+    publish: impl FnMut(&Path, &Path) -> Result<(), AtomicRenameError>,
+    before_open_file: impl FnMut(&Path),
+    during_copy_file: impl FnMut(&Path),
+) -> Result<(PathBuf, BTreeMap<PathBuf, CopiedSource>), String> {
+    copy_into_with_manifest_outcome(src, dest_dir, publish, before_open_file, during_copy_file)
+        .map_err(|(_, e)| e)
+}
+
+type CopyManifestResult =
+    Result<(PathBuf, BTreeMap<PathBuf, CopiedSource>), (Option<PathBuf>, String)>;
+
+fn copy_into_with_manifest_outcome(
     src: &Path,
     dest_dir: &Path,
     publish: impl FnMut(&Path, &Path) -> Result<(), AtomicRenameError>,
     mut before_open_file: impl FnMut(&Path),
     mut during_copy_file: impl FnMut(&Path),
-) -> Result<(PathBuf, BTreeMap<PathBuf, CopiedSource>), String> {
+) -> CopyManifestResult {
     if !cfg!(any(unix, windows)) {
-        return Err("Atomic staged copy is unsupported without reliable source/staging entry identity on this platform; source unchanged".into());
+        return Err((
+            None,
+            "Atomic staged copy is unsupported without reliable source/staging entry identity on this platform; source unchanged".into(),
+        ));
     }
-    let src = normalize_source_path(src)?;
-    let target = transfer_target(&src, dest_dir)?;
-    let mut stage = CopyStage::create(target.parent().expect("canonical destination parent"))?;
+    let src = normalize_source_path(src).map_err(|e| (None, e))?;
+    let target = transfer_target(&src, dest_dir).map_err(|e| (None, e))?;
+    let mut stage = CopyStage::create(target.parent().expect("canonical destination parent"))
+        .map_err(|e| (None, e))?;
     let payload = stage.root.join("payload");
     let result = stage
         .copy_entry(&src, &payload, &mut before_open_file, &mut during_copy_file)
@@ -1044,9 +1136,12 @@ fn copy_into_with_manifest(
     let cleanup = stage.cleanup();
     match (result, cleanup) {
         (Ok(path), Ok(())) => Ok((path, copied_sources)),
-        (Ok(path), Err(e)) => Err(format!("Copy published at '{}'; {e}", path.display())),
-        (Err(e), Ok(())) => Err(e),
-        (Err(e), Err(cleanup)) => Err(format!("{e}; {cleanup}")),
+        (Ok(path), Err(e)) => {
+            let msg = format!("Copy published at '{}'; {e}", path.display());
+            Err((Some(path), msg))
+        }
+        (Err(e), Ok(())) => Err((None, e)),
+        (Err(e), Err(cleanup)) => Err((None, format!("{e}; {cleanup}"))),
     }
 }
 
@@ -1070,7 +1165,7 @@ fn remove_copied_sources(
     mut before_entry_remove: impl FnMut(&Path),
     mut remove_leaf: impl FnMut(&Path, &EntryIdentity) -> io::Result<()>,
     mut remove_dir: impl FnMut(&Path) -> io::Result<()>,
-) -> Result<(), String> {
+) -> Result<(), (Vec<(PathBuf, bool)>, String)> {
     let report = |removed_any: bool, reason: String| {
         if removed_any {
             format!(
@@ -1092,9 +1187,12 @@ fn remove_copied_sources(
     // checks cannot prove a source file was unmodified before deletion. Fail
     // closed until writer-excluding handle locks are implemented.
     if cfg!(windows) {
-        return Err(report(
-            false,
-            "automatic cross-device source deletion is disabled on Windows until writer-excluding handle locks are implemented".into(),
+        return Err((
+            Vec::new(),
+            report(
+                false,
+                "automatic cross-device source deletion is disabled on Windows until writer-excluding handle locks are implemented".into(),
+            ),
         ));
     }
 
@@ -1102,37 +1200,53 @@ fn remove_copied_sources(
     // copy-time SHA-256 content hashes for regular files) AND no recorded
     // directory has gained uncopied children before deleting anything.
     for (path, recorded) in copied_sources {
-        let now = EntryIdentity::from_path(path)
-            .map_err(|e| report(false, format!("cannot verify source '{}': {e}", path.display())))?;
+        let now = EntryIdentity::from_path(path).map_err(|e| {
+            (
+                Vec::new(),
+                report(false, format!("cannot verify source '{}': {e}", path.display())),
+            )
+        })?;
         if !recorded.id.unchanged_entry(&now) {
-            return Err(report(
-                false,
-                format!("source changed since copying began: '{}'", path.display()),
+            return Err((
+                Vec::new(),
+                report(
+                    false,
+                    format!("source changed since copying began: '{}'", path.display()),
+                ),
             ));
         }
         if recorded.id.is_file() {
             verify_source_file_content(path, &recorded.id, recorded.content_hash.as_ref())
-                .map_err(|reason| report(false, reason))?;
+                .map_err(|reason| (Vec::new(), report(false, reason)))?;
         } else if recorded.id.is_dir() {
             for entry in fs::read_dir(path).map_err(|e| {
-                report(
-                    false,
-                    format!("cannot inspect source directory '{}': {e}", path.display()),
+                (
+                    Vec::new(),
+                    report(
+                        false,
+                        format!("cannot inspect source directory '{}': {e}", path.display()),
+                    ),
                 )
             })? {
                 let entry = entry.map_err(|e| {
-                    report(
-                        false,
-                        format!("cannot read source directory '{}': {e}", path.display()),
+                    (
+                        Vec::new(),
+                        report(
+                            false,
+                            format!("cannot read source directory '{}': {e}", path.display()),
+                        ),
                     )
                 })?;
                 if !copied_sources.contains_key(&entry.path()) {
-                    return Err(report(
-                        false,
-                        format!(
-                            "source directory '{}' gained uncopied entry '{}'",
-                            path.display(),
-                            entry.path().display()
+                    return Err((
+                        Vec::new(),
+                        report(
+                            false,
+                            format!(
+                                "source directory '{}' gained uncopied entry '{}'",
+                                path.display(),
+                                entry.path().display()
+                            ),
                         ),
                     ));
                 }
@@ -1143,71 +1257,104 @@ fn remove_copied_sources(
     before_pass2(src_root, published);
 
     // Pass 2: remove recorded entries deepest-first without remove_dir_all.
-    let mut removed_any = false;
+    let mut removed_entries: Vec<(PathBuf, bool)> = Vec::new();
     for (path, recorded) in copied_sources.iter().rev() {
         before_entry_remove(path);
+        let removed_any = !removed_entries.is_empty();
         for ancestor in path.ancestors().skip(1) {
             if let Some(anc_recorded) = copied_sources.get(ancestor) {
-                let anc_now = EntryIdentity::from_path(ancestor).map_err(|e| {
-                    report(
-                        removed_any,
-                        format!("cannot verify source ancestor '{}': {e}", ancestor.display()),
-                    )
-                })?;
+                let anc_now = match EntryIdentity::from_path(ancestor) {
+                    Ok(now) => now,
+                    Err(e) => {
+                        return Err((
+                            removed_entries,
+                            report(
+                                removed_any,
+                                format!("cannot verify source ancestor '{}': {e}", ancestor.display()),
+                            ),
+                        ));
+                    }
+                };
                 if !anc_recorded.id.same_entry(&anc_now) {
-                    return Err(report(
-                        removed_any,
-                        format!(
-                            "source ancestor changed before removal: '{}'",
-                            ancestor.display()
+                    return Err((
+                        removed_entries,
+                        report(
+                            removed_any,
+                            format!(
+                                "source ancestor changed before removal: '{}'",
+                                ancestor.display()
+                            ),
                         ),
                     ));
                 }
             }
         }
-        let now = EntryIdentity::from_path(path).map_err(|e| {
-            report(
-                removed_any,
-                format!("cannot verify source '{}': {e}", path.display()),
-            )
-        })?;
-        if recorded.id.is_dir() {
-            if !recorded.id.same_entry(&now) {
-                return Err(report(
-                    removed_any,
-                    format!("source directory changed before removal: '{}'", path.display()),
+        let now = match EntryIdentity::from_path(path) {
+            Ok(now) => now,
+            Err(e) => {
+                return Err((
+                    removed_entries,
+                    report(
+                        removed_any,
+                        format!("cannot verify source '{}': {e}", path.display()),
+                    ),
                 ));
             }
-            remove_dir(path).map_err(|e| {
-                report(
-                    removed_any,
-                    format!("source removal failed for '{}': {e}", path.display()),
-                )
-            })?;
+        };
+        if recorded.id.is_dir() {
+            if !recorded.id.same_entry(&now) {
+                return Err((
+                    removed_entries,
+                    report(
+                        removed_any,
+                        format!("source directory changed before removal: '{}'", path.display()),
+                    ),
+                ));
+            }
+            if let Err(e) = remove_dir(path) {
+                return Err((
+                    removed_entries,
+                    report(
+                        removed_any,
+                        format!("source removal failed for '{}': {e}", path.display()),
+                    ),
+                ));
+            }
+            removed_entries.push((path.to_path_buf(), true));
         } else {
             if !recorded.id.unchanged_entry(&now) {
-                return Err(report(
-                    removed_any,
-                    format!("source changed since copying began: '{}'", path.display()),
+                return Err((
+                    removed_entries,
+                    report(
+                        removed_any,
+                        format!("source changed since copying began: '{}'", path.display()),
+                    ),
                 ));
             }
             if recorded.id.is_file() {
-                verify_source_file_content(path, &recorded.id, recorded.content_hash.as_ref())
-                    .map_err(|reason| report(removed_any, reason))?;
+                if let Err(reason) =
+                    verify_source_file_content(path, &recorded.id, recorded.content_hash.as_ref())
+                {
+                    return Err((removed_entries, report(removed_any, reason)));
+                }
             }
-            remove_leaf(path, &recorded.id).map_err(|e| {
-                report(
-                    removed_any,
-                    format!("source removal failed for '{}': {e}", path.display()),
-                )
-            })?;
+            if let Err(e) = remove_leaf(path, &recorded.id) {
+                return Err((
+                    removed_entries,
+                    report(
+                        removed_any,
+                        format!("source removal failed for '{}': {e}", path.display()),
+                    ),
+                ));
+            }
+            removed_entries.push((path.to_path_buf(), false));
         }
-        removed_any = true;
     }
 
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn move_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
     move_into_with(
         src,
@@ -1219,6 +1366,55 @@ pub(crate) fn move_into(src: &Path, dest_dir: &Path) -> Result<PathBuf, String> 
     )
 }
 
+pub(crate) fn move_into_outcome(src: &Path, dest_dir: &Path) -> MoveOutcome {
+    move_into_with_hooks_outcome(
+        src,
+        dest_dir,
+        atomic_rename_no_replace,
+        atomic_rename_no_replace,
+        |_, _| {},
+        |_, _| {},
+        |_| {},
+        |path, id| {
+            if id.is_dir_for_remove() {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            }
+        },
+        |path| fs::remove_dir(path),
+    )
+    .0
+}
+
+#[cfg(test)]
+pub(crate) fn move_into_outcome_forced_exdev(
+    src: &Path,
+    dest_dir: &Path,
+    before_pass1: impl FnOnce(&Path, &Path),
+    before_entry_remove: impl FnMut(&Path),
+) -> MoveOutcome {
+    move_into_with_hooks_outcome(
+        src,
+        dest_dir,
+        |_, _| Err(AtomicRenameError::CrossDevice),
+        atomic_rename_no_replace,
+        before_pass1,
+        |_, _| {},
+        before_entry_remove,
+        |path, id| {
+            if id.is_dir_for_remove() {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            }
+        },
+        |path| fs::remove_dir(path),
+    )
+    .0
+}
+
+#[cfg(test)]
 fn move_into_with(
     src: &Path,
     dest_dir: &Path,
@@ -1246,6 +1442,7 @@ fn move_into_with(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn move_into_with_hooks(
     src: &Path,
@@ -1258,23 +1455,135 @@ fn move_into_with_hooks(
     remove_leaf: impl FnMut(&Path, &EntryIdentity) -> io::Result<()>,
     remove_dir: impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<PathBuf, String> {
-    let src = normalize_source_path(src)?;
-    let target = transfer_target(&src, dest_dir)?;
+    let (outcome, noop_path) = move_into_with_hooks_outcome(
+        src,
+        dest_dir,
+        rename,
+        publish_copy,
+        before_pass1,
+        before_pass2,
+        before_entry_remove,
+        remove_leaf,
+        remove_dir,
+    );
+    if let Some(err) = outcome.error {
+        return Err(err);
+    }
+    if let Some(published) = outcome.published {
+        return Ok(published);
+    }
+    Ok(noop_path.expect("same-folder no-op returns normalized src"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_into_with_hooks_outcome(
+    src: &Path,
+    dest_dir: &Path,
+    rename: impl FnMut(&Path, &Path) -> Result<(), AtomicRenameError>,
+    publish_copy: impl FnMut(&Path, &Path) -> Result<(), AtomicRenameError>,
+    before_pass1: impl FnOnce(&Path, &Path),
+    before_pass2: impl FnMut(&Path, &Path),
+    before_entry_remove: impl FnMut(&Path),
+    remove_leaf: impl FnMut(&Path, &EntryIdentity) -> io::Result<()>,
+    remove_dir: impl FnMut(&Path) -> io::Result<()>,
+) -> (MoveOutcome, Option<PathBuf>) {
+    let src = match normalize_source_path(src) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                MoveOutcome {
+                    published: None,
+                    source_outcome: MoveSourceOutcome::Unchanged,
+                    error: Some(e),
+                },
+                None,
+            );
+        }
+    };
+    let target = match transfer_target(&src, dest_dir) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                MoveOutcome {
+                    published: None,
+                    source_outcome: MoveSourceOutcome::Unchanged,
+                    error: Some(e),
+                },
+                None,
+            );
+        }
+    };
     let parent = src
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if dunce::canonicalize(parent).map_err(|e| e.to_string())? == target.parent().unwrap() {
-        return Ok(src);
+    let canon_parent = match dunce::canonicalize(parent) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                MoveOutcome {
+                    published: None,
+                    source_outcome: MoveSourceOutcome::Unchanged,
+                    error: Some(e.to_string()),
+                },
+                None,
+            );
+        }
+    };
+    if canon_parent == target.parent().unwrap() {
+        return (
+            MoveOutcome {
+                published: None,
+                source_outcome: MoveSourceOutcome::Unchanged,
+                error: None,
+            },
+            Some(src),
+        );
     }
     match publish_candidates(&src, &target, rename) {
-        Ok(path) => return Ok(path),
+        Ok(path) => {
+            return (
+                MoveOutcome {
+                    published: Some(path),
+                    source_outcome: MoveSourceOutcome::RemovedAll,
+                    error: None,
+                },
+                None,
+            );
+        }
         Err(AtomicRenameError::CrossDevice) => {}
-        Err(e) => return Err(e.to_string()),
+        Err(e) => {
+            return (
+                MoveOutcome {
+                    published: None,
+                    source_outcome: MoveSourceOutcome::Unchanged,
+                    error: Some(e.to_string()),
+                },
+                None,
+            );
+        }
     }
-    let (published, copied_sources) = copy_into_with_manifest(&src, dest_dir, publish_copy, |_| {}, |_| {})?;
+    let (published, copied_sources) = match copy_into_with_manifest_outcome(
+        &src,
+        dest_dir,
+        publish_copy,
+        |_| {},
+        |_| {},
+    ) {
+        Ok(v) => v,
+        Err((published, err)) => {
+            return (
+                MoveOutcome {
+                    published,
+                    source_outcome: MoveSourceOutcome::Unchanged,
+                    error: Some(err),
+                },
+                None,
+            );
+        }
+    };
     before_pass1(&src, &published);
-    remove_copied_sources(
+    match remove_copied_sources(
         &src,
         &published,
         &copied_sources,
@@ -1282,8 +1591,31 @@ fn move_into_with_hooks(
         before_entry_remove,
         remove_leaf,
         remove_dir,
-    )?;
-    Ok(published)
+    ) {
+        Ok(()) => (
+            MoveOutcome {
+                published: Some(published),
+                source_outcome: MoveSourceOutcome::RemovedAll,
+                error: None,
+            },
+            None,
+        ),
+        Err((removed_entries, err)) => {
+            let source_outcome = if removed_entries.is_empty() {
+                MoveSourceOutcome::Unchanged
+            } else {
+                MoveSourceOutcome::PartiallyRemoved(removed_entries)
+            };
+            (
+                MoveOutcome {
+                    published: Some(published),
+                    source_outcome,
+                    error: Some(err),
+                },
+                None,
+            )
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

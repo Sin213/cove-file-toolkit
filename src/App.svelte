@@ -13,8 +13,6 @@
     getSettings,
     getCacheInfo,
     loadCachedIndex,
-    getIndexStats,
-    getIndexRoots,
     getIndexScanState,
     defaultRoot,
     openPath,
@@ -25,6 +23,7 @@
   import {
     initScanListeners,
     refreshIndexStats,
+    refreshIndexCacheInfo,
     getIndexState,
     getDiskState,
     syncDiskScanState,
@@ -168,14 +167,7 @@
     } catch {
       settings = null;
     }
-    try {
-      cacheInfo = await getCacheInfo();
-    } catch {
-      cacheInfo = null;
-    }
-    // Sync into the global scan store so its banner can reflect cache info.
-    const idx = getIndexState();
-    idx.cacheInfo = cacheInfo;
+    cacheInfo = await refreshIndexCacheInfo();
   }
 
   function handleKey(e: KeyboardEvent) {
@@ -280,9 +272,7 @@
         await refreshIndexStats();
         return;
       }
-      idx.stats = await getIndexStats();
-      idx.cacheInfo = await getCacheInfo();
-      idx.rootViews = await getIndexRoots();
+      await refreshIndexStats();
       // Defensive double-check: if stats came back empty for any reason,
       // don't mark Search ready over a phantom index.
       if ((idx.stats?.total ?? 0) === 0) {

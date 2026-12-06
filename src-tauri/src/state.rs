@@ -30,6 +30,15 @@ pub enum PendingScanRemoval {
         dir_paths: Vec<String>,
         pre_root_gens: HashMap<String, u64>,
     },
+    /// Public filesystem region touched by a Cove mutation (rename, bulk
+    /// rename, undo rename, move, or copy). Reconciled against current
+    /// filesystem state under `publish_guard` so concurrent or multi-step
+    /// operations converge to actual disk state without replaying stale events.
+    RefreshRegion {
+        probe_path: String,
+        candidates: Vec<String>,
+        is_dir: bool,
+    },
 }
 
 pub type PendingScanRemovals = Option<(String, Vec<PendingScanRemoval>)>;
@@ -158,6 +167,35 @@ fn hydrate_from_cache(
     Option<IndexedSummary>,
     HashMap<String, IndexRootRuntime>,
 ) {
+    hydrate_from_cache_with(settings, |enabled_ids| {
+        crate::cache::load_cache(Some(enabled_ids))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn hydrate_from_cache_in_dir(
+    dir: &Path,
+    settings: &Settings,
+) -> (
+    FileIndex,
+    Option<IndexedSummary>,
+    HashMap<String, IndexRootRuntime>,
+) {
+    hydrate_from_cache_with(settings, |enabled_ids| {
+        crate::cache::load_cache_in_dir(dir, Some(enabled_ids))
+    })
+}
+
+fn hydrate_from_cache_with(
+    settings: &Settings,
+    loader: impl FnOnce(
+        &std::collections::HashSet<String>,
+    ) -> Result<(crate::cache::CacheInfo, FileIndex), String>,
+) -> (
+    FileIndex,
+    Option<IndexedSummary>,
+    HashMap<String, IndexRootRuntime>,
+) {
     let enabled_ids: std::collections::HashSet<String> = settings
         .indexed_roots
         .iter()
@@ -165,7 +203,7 @@ fn hydrate_from_cache(
         .map(|r| r.id.clone())
         .collect();
 
-    let (info, index) = match crate::cache::load_cache(Some(&enabled_ids)) {
+    let (info, index) = match loader(&enabled_ids) {
         Ok(v) => v,
         Err(e) => {
             // "No cached index" on first run is the common path, not an
@@ -178,10 +216,12 @@ fn hydrate_from_cache(
         }
     };
 
-    if index.len() == 0 {
-        // Cache exists but the enabled-root filter dropped every entry.
-        // Same outcome as no cache — frontend renders "No index loaded"
-        // and the user can rebuild.
+    if index.len() == 0 && index.roots.is_empty() {
+        // Cache exists but the enabled-root filter dropped every root and
+        // entry. Same outcome as no cache — frontend renders "No index loaded"
+        // and the user can rebuild. A previously indexed enabled root whose
+        // entries were all removed keeps its `RootMeta` so later incremental
+        // insertions (copy/move/rename into it) still recognize it as indexed.
         return (FileIndex::default(), None, HashMap::new());
     }
 

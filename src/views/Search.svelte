@@ -567,6 +567,7 @@
   });
 
   onMount(() => {
+    let mounted = true;
     window.addEventListener("keydown", onKey);
 
     (async () => {
@@ -575,6 +576,7 @@
       // event was missed, or where the index finished before the listener
       // was wired up.
       await syncIndexScanState();
+      if (!mounted) return;
 
       // If the index already has data (e.g. cache was loaded at boot, or another
       // tab triggered a scan), surface results immediately.
@@ -583,11 +585,13 @@
       } else {
         // Try to refresh stats in case backend has data we don't know about.
         await refreshIndexStats();
-        if ((idx.stats?.total ?? 0) > 0) doSearch();
+        if (!mounted) return;
+        if ((idx.stats?.total ?? 0) > 0 && results.length === 0) doSearch();
       }
     })();
 
     return () => {
+      mounted = false;
       window.removeEventListener("keydown", onKey);
       invalidateSearchState();
     };

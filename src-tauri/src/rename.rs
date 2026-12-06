@@ -745,6 +745,47 @@ fn format_rollback_error(
     out
 }
 
+#[derive(Debug)]
+pub(crate) struct ApplyRenameOutcome {
+    pub records: Option<Vec<RenameRecord>>,
+    /// Public original/final paths whose filesystem state may have changed
+    /// (empty when validation/probe failed before staging or nothing needed
+    /// renaming; includes staged public paths even after a clean rollback so
+    /// concurrent scans that walked during staging cannot drop restored
+    /// originals). Never includes private staging directories.
+    pub affected_public_paths: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UndoRenameOutcome {
+    pub applied: Vec<RenameRecord>,
+    pub error: Option<String>,
+}
+
+fn collect_unique_public_paths(
+    staged: &[StagedRename],
+    records: &[RenameRecord],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in staged {
+        if seen.insert(s.original.clone()) {
+            out.push(s.original.clone());
+        }
+    }
+    for r in records {
+        if seen.insert(r.original.clone()) {
+            out.push(r.original.clone());
+        }
+        if seen.insert(r.renamed.clone()) {
+            out.push(r.renamed.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn apply_rename(previews: &[RenamePreviewItem]) -> Result<Vec<RenameRecord>, String> {
     apply_rename_inner(
         previews,
@@ -754,18 +795,58 @@ pub fn apply_rename(previews: &[RenamePreviewItem]) -> Result<Vec<RenameRecord>,
     )
 }
 
+pub(crate) fn apply_rename_outcome(previews: &[RenamePreviewItem]) -> ApplyRenameOutcome {
+    apply_rename_outcome_inner(
+        previews,
+        fileops::probe_no_replace,
+        atomic_rename_no_replace,
+        |_| {},
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn apply_rename_outcome_before_publish(
+    previews: &[RenamePreviewItem],
+    before_publish: impl FnMut(&str),
+) -> ApplyRenameOutcome {
+    apply_rename_outcome_inner(
+        previews,
+        fileops::probe_no_replace,
+        atomic_rename_no_replace,
+        before_publish,
+    )
+}
+
+#[cfg(test)]
 fn apply_rename_inner(
+    previews: &[RenamePreviewItem],
+    probe: impl FnMut(&Path) -> Result<(), AtomicRenameError>,
+    publish: impl FnMut(&Path, &Path) -> Result<(), AtomicRenameError>,
+    before_publish: impl FnMut(&str),
+) -> Result<Vec<RenameRecord>, String> {
+    let outcome = apply_rename_outcome_inner(previews, probe, publish, before_publish);
+    match outcome.records {
+        Some(records) => Ok(records),
+        None => Err(outcome.error.unwrap_or_default()),
+    }
+}
+
+fn apply_rename_outcome_inner(
     previews: &[RenamePreviewItem],
     mut probe: impl FnMut(&Path) -> Result<(), AtomicRenameError>,
     mut publish: impl FnMut(&Path, &Path) -> Result<(), AtomicRenameError>,
     mut before_publish: impl FnMut(&str),
-) -> Result<Vec<RenameRecord>, String> {
+) -> ApplyRenameOutcome {
     for p in previews {
         if p.status == "error" || p.status == "conflict" {
-            return Err(format!(
-                "Cannot apply: '{}' has status '{}'",
-                p.original_name, p.status
-            ));
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: Vec::new(),
+                error: Some(format!(
+                    "Cannot apply: '{}' has status '{}'",
+                    p.original_name, p.status
+                )),
+            };
         }
     }
 
@@ -779,7 +860,11 @@ fn apply_rename_inner(
         .collect();
 
     if ops.is_empty() {
-        return Ok(Vec::new());
+        return ApplyRenameOutcome {
+            records: Some(Vec::new()),
+            affected_public_paths: Vec::new(),
+            error: None,
+        };
     }
 
     let mut registry = TempRegistry::new();
@@ -793,21 +878,29 @@ fn apply_rename_inner(
             .and_then(|parent| registry.reserve_for(parent).map(|_| ()));
         if let Err(e) = reservation {
             let leftovers = registry.cleanup_empty();
-            return Err(format_rollback_error(e, &[], &leftovers));
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: Vec::new(),
+                error: Some(format_rollback_error(e, &[], &leftovers)),
+            };
         }
     }
     for dir in registry.dirs.values() {
         if let Err(e) = probe(&dir.path) {
             let leftovers = registry.cleanup_empty();
-            return Err(format_rollback_error(
-                format!(
-                    "Atomic no-replace capability probe in '{}' failed: {}",
-                    dir.path.display(),
-                    e
-                ),
-                &[],
-                &leftovers,
-            ));
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: Vec::new(),
+                error: Some(format_rollback_error(
+                    format!(
+                        "Atomic no-replace capability probe in '{}' failed: {}",
+                        dir.path.display(),
+                        e
+                    ),
+                    &[],
+                    &leftovers,
+                )),
+            };
         }
     }
 
@@ -825,21 +918,31 @@ fn apply_rename_inner(
                 Err(e) => {
                     let rb = rollback_full(&mut registry, &[], &staged, 0);
                     let leftovers = registry.cleanup_empty();
-                    return Err(format_rollback_error(
-                        format!("Cannot reserve temp for '{}': {}", p.original_name, e),
-                        &rb,
-                        &leftovers,
-                    ));
+                    let affected = collect_unique_public_paths(&staged, &[]);
+                    return ApplyRenameOutcome {
+                        records: None,
+                        affected_public_paths: affected,
+                        error: Some(format_rollback_error(
+                            format!("Cannot reserve temp for '{}': {}", p.original_name, e),
+                            &rb,
+                            &leftovers,
+                        )),
+                    };
                 }
             };
         if let Err(e) = std::fs::rename(&p.original_path, &temp_path) {
             let rb = rollback_full(&mut registry, &[], &staged, 0);
             let leftovers = registry.cleanup_empty();
-            return Err(format_rollback_error(
-                format!("Failed to stage '{}': {}", p.original_name, e),
-                &rb,
-                &leftovers,
-            ));
+            let affected = collect_unique_public_paths(&staged, &[]);
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: affected,
+                error: Some(format_rollback_error(
+                    format!("Failed to stage '{}': {}", p.original_name, e),
+                    &rb,
+                    &leftovers,
+                )),
+            };
         }
         staged.push(StagedRename {
             original: p.original_path.clone(),
@@ -865,7 +968,12 @@ fn apply_rename_inner(
                     s.original_name, s.final_path, other
                 ),
             };
-            return Err(format_rollback_error(primary, &rb, &leftovers));
+            let affected = collect_unique_public_paths(&staged, &records);
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: affected,
+                error: Some(format_rollback_error(primary, &rb, &leftovers)),
+            };
         }
         records.push(RenameRecord {
             original: s.original.clone(),
@@ -878,15 +986,35 @@ fn apply_rename_inner(
     // them so the user can investigate manually.
     let _ = registry.cleanup_empty();
 
-    Ok(records)
+    let affected_public_paths = collect_unique_public_paths(&[], &records);
+    ApplyRenameOutcome {
+        records: Some(records),
+        affected_public_paths,
+        error: None,
+    }
 }
 
-pub fn undo_rename(records: &[RenameRecord]) -> Result<(), String> {
+pub(crate) fn undo_rename_outcome_with(
+    records: &[RenameRecord],
+    mut before_step: impl FnMut(&RenameRecord),
+) -> UndoRenameOutcome {
+    let mut applied = Vec::new();
     for record in records.iter().rev() {
-        std::fs::rename(&record.renamed, &record.original)
-            .map_err(|e| format!("Failed to undo '{}': {}", record.renamed, e))?;
+        before_step(record);
+        match std::fs::rename(&record.renamed, &record.original) {
+            Ok(()) => applied.push(record.clone()),
+            Err(e) => {
+                return UndoRenameOutcome {
+                    applied,
+                    error: Some(format!("Failed to undo '{}': {}", record.renamed, e)),
+                };
+            }
+        }
     }
-    Ok(())
+    UndoRenameOutcome {
+        applied,
+        error: None,
+    }
 }
 
 #[cfg(test)]

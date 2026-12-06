@@ -44,17 +44,6 @@ pub struct RemovalReport {
     pub removed_by_root: HashMap<String, u64>,
 }
 
-impl RemovalReport {
-    pub fn merge(&mut self, other: RemovalReport) {
-        self.removed_total += other.removed_total;
-        self.removed_files += other.removed_files;
-        self.removed_dirs += other.removed_dirs;
-        for (root_id, count) in other.removed_by_root {
-            *self.removed_by_root.entry(root_id).or_insert(0) += count;
-        }
-    }
-}
-
 /// Normalize a path string for index matching without dereferencing symlinks
 /// or lexically collapsing `..`. Collapses redundant separators and strips
 /// trailing separators while preserving filesystem roots (`/` or `C:\`).
@@ -126,7 +115,7 @@ fn is_windows_root(path: &str) -> bool {
 
 /// Split a normalized non-root path into `(parent, name)` matching `FileIndex`
 /// storage conventions.
-fn split_normalized_path(norm: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_normalized_path(norm: &str) -> Option<(&str, &str)> {
     if norm.is_empty() {
         return None;
     }
@@ -378,6 +367,22 @@ impl FileIndex {
         removals: &[IndexRemoval],
         only_roots: Option<&HashSet<String>>,
     ) -> RemovalReport {
+        self.remove_paths_with_exclusions(removals, only_roots, &[], &[])
+    }
+
+    /// Like `remove_paths_for_roots`, additionally preserving:
+    /// - strict descendants whose parent is equal to or under any directory in
+    ///   `preserve_descendants_of` (used when `read_dir` fails on a directory
+    ///   while the directory entry itself was refreshed), and
+    /// - both the entry itself and any descendants matching `preserve_subtrees`
+    ///   (used when `symlink_metadata` fails with a non-`NotFound` error).
+    pub fn remove_paths_with_exclusions(
+        &mut self,
+        removals: &[IndexRemoval],
+        only_roots: Option<&HashSet<String>>,
+        preserve_descendants_of: &[String],
+        preserve_subtrees: &[String],
+    ) -> RemovalReport {
         let len = self.len();
         if removals.is_empty() || len == 0 {
             return RemovalReport::default();
@@ -387,6 +392,17 @@ impl FileIndex {
                 return RemovalReport::default();
             }
         }
+
+        let norm_preserve_desc: Vec<String> = preserve_descendants_of
+            .iter()
+            .map(|p| normalize_index_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let norm_preserve_subtrees: Vec<String> = preserve_subtrees
+            .iter()
+            .map(|p| normalize_index_path(p))
+            .filter(|p| !p.is_empty())
+            .collect();
 
         let mut dir_targets: Vec<String> = Vec::new();
         let mut dir_seen: HashSet<String> = HashSet::new();
@@ -463,7 +479,17 @@ impl FileIndex {
                     CLASS_FALLBACK_FULL
                 } else {
                     let norm_parent = normalize_index_path(raw_parent);
-                    if dir_targets
+                    if (!norm_preserve_desc.is_empty()
+                        && norm_preserve_desc
+                            .iter()
+                            .any(|p| is_same_or_under_path(&norm_parent, p)))
+                        || (!norm_preserve_subtrees.is_empty()
+                            && norm_preserve_subtrees
+                                .iter()
+                                .any(|p| is_same_or_under_path(&norm_parent, p)))
+                    {
+                        CLASS_SKIP
+                    } else if dir_targets
                         .iter()
                         .any(|d| is_same_or_under_path(&norm_parent, d))
                     {
@@ -480,7 +506,7 @@ impl FileIndex {
                 }
             }
 
-            let should_remove = match class {
+            let mut should_remove = match class {
                 CLASS_SKIP => false,
                 CLASS_REMOVE_ALL => true,
                 CLASS_CHECK_EXACT => {
@@ -493,10 +519,33 @@ impl FileIndex {
                     let parent = self.get_parent(read).unwrap_or("");
                     let name = self.get_name(read).unwrap_or("");
                     let full = normalize_index_path(&join_path(parent, name));
-                    exact_full.contains(&full)
-                        || dir_targets.iter().any(|d| is_same_or_under_path(&full, d))
+                    let preserved = (!norm_preserve_desc.is_empty()
+                        && split_normalized_path(&full).is_some_and(|(p, _)| {
+                            norm_preserve_desc
+                                .iter()
+                                .any(|d| is_same_or_under_path(p, d))
+                        }))
+                        || (!norm_preserve_subtrees.is_empty()
+                            && norm_preserve_subtrees
+                                .iter()
+                                .any(|d| is_same_or_under_path(&full, d)));
+                    !preserved
+                        && (exact_full.contains(&full)
+                            || dir_targets.iter().any(|d| is_same_or_under_path(&full, d)))
                 }
             };
+
+            if should_remove && !norm_preserve_subtrees.is_empty() && class != CLASS_FALLBACK_FULL {
+                let parent = self.get_parent(read).unwrap_or("");
+                let name = self.get_name(read).unwrap_or("");
+                let full = normalize_index_path(&join_path(parent, name));
+                if norm_preserve_subtrees
+                    .iter()
+                    .any(|p| is_same_or_under_path(&full, p))
+                {
+                    should_remove = false;
+                }
+            }
 
             if should_remove {
                 report.removed_total += 1;

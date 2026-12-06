@@ -14,10 +14,12 @@ interface MockControl {
   searchCalls: number;
   page1Calls: number;
   statsCalls: number;
+  rootsCalls: number;
   scanStarts: number;
   resolveHeldSearch: (() => void) | null;
   resolveHeldLoadMore: (() => void) | null;
   resolveHeldPostMutationReset: (() => void) | null;
+  resolveHeldStats: (() => void) | null;
 }
 
 async function setupSearchApp(
@@ -28,23 +30,33 @@ async function setupSearchApp(
     holdSearchQuery?: string;
     holdLoadMorePage?: number;
     holdPostMutationReset?: boolean;
+    holdFirstStats?: boolean;
+    diskRootInfo?: {
+      path: string;
+      name: string;
+      children: Array<{ name: string; path: string; is_dir: boolean; size: number }>;
+    };
   },
 ) {
   await page.addInitScript((cfg) => {
     let items: MockItem[] = cfg.initialItems.map((x) => ({ ...x }));
+    let renameHistory: Array<{ original: string; renamed: string }> | null = null;
     let heldSearchDone = false;
     let heldLoadMoreDone = false;
     let mutated = false;
     let heldPostMutationDone = false;
+    let heldStatsDone = false;
 
     const ctrl: MockControl = {
       searchCalls: 0,
       page1Calls: 0,
       statsCalls: 0,
+      rootsCalls: 0,
       scanStarts: 0,
       resolveHeldSearch: null,
       resolveHeldLoadMore: null,
       resolveHeldPostMutationReset: null,
+      resolveHeldStats: null,
     };
 
     const removePath = (target: string) => {
@@ -108,12 +120,79 @@ async function setupSearchApp(
               ],
             };
           }
-          if (command === "get_disk_usage_scan_state") return { status: "idle" };
+          if (command === "get_disk_usage_scan_state") {
+            if (cfg.diskRootInfo) {
+              return {
+                scan_id: "du-1",
+                root_path: cfg.diskRootInfo.path,
+                status: "completed",
+                phase: "done",
+                engine: "mock",
+                current_path: cfg.diskRootInfo.path,
+                elapsed_ms: 1,
+                files_scanned: items.filter((i) => !i.is_dir).length,
+                dirs_scanned: items.filter((i) => i.is_dir).length,
+                bytes_scanned: items.reduce((n, i) => n + i.size, 0),
+                errors_count: 0,
+                skipped_count: 0,
+                message: "Scan complete",
+                final_summary: {
+                  job_id: "du-1",
+                  root: cfg.diskRootInfo.path,
+                  total_size: items.reduce((n, i) => n + i.size, 0),
+                  total_files: items.filter((i) => !i.is_dir).length,
+                  total_dirs: items.filter((i) => i.is_dir).length,
+                  errors: 0,
+                  skipped: 0,
+                  elapsed_ms: 1,
+                  engine: "mock",
+                },
+              };
+            }
+            return { status: "idle" };
+          }
+          if (command === "get_disk_usage" || command === "rescan_disk_dir") {
+            const reqPath = String(args?.path ?? cfg.diskRootInfo?.path ?? "/mock");
+            const prefix = reqPath.endsWith("/") ? reqPath : `${reqPath}/`;
+            const directChildren = items
+              .filter((i) => i.path.startsWith(prefix) && !i.path.slice(prefix.length).includes("/"))
+              .map((i) => ({
+                name: i.name,
+                path: i.path,
+                size: i.size,
+                file_count: i.is_dir ? 0 : 1,
+                dir_count: i.is_dir ? 1 : 0,
+                child_count: 0,
+                item_count: 1,
+                mtime: i.mtime,
+                percentage: 50,
+                is_dir: i.is_dir,
+              }));
+            return {
+              path: reqPath,
+              name: reqPath.split("/").pop() || reqPath,
+              total_size: directChildren.reduce((n, c) => n + c.size, 0),
+              total_file_count: directChildren.filter((c) => !c.is_dir).length,
+              own_size: 0,
+              own_file_count: 0,
+              children: directChildren,
+              extensions: [],
+              largest_files: [],
+            };
+          }
           if (command === "get_index_stats") {
             ctrl.statsCalls++;
-            return statsSnapshot();
+            const snap = statsSnapshot();
+            if (cfg.holdFirstStats && !heldStatsDone) {
+              heldStatsDone = true;
+              await new Promise<void>((resolve) => {
+                ctrl.resolveHeldStats = resolve;
+              });
+            }
+            return snap;
           }
           if (command === "get_index_roots") {
+            ctrl.rootsCalls++;
             const st = statsSnapshot();
             return [
               {
@@ -194,6 +273,112 @@ async function setupSearchApp(
                 throw new Error(`Delete failed for '${p}': Permission denied`);
               }
               removePath(p);
+            }
+            return undefined;
+          }
+          if (command === "preview_rename") {
+            const paths: string[] = args?.paths ?? [];
+            const rules: any[] = args?.rules ?? [];
+            return paths.map((p) => {
+              const slash = p.lastIndexOf("/");
+              const dir = slash >= 0 ? p.slice(0, slash) : "";
+              const orig = slash >= 0 ? p.slice(slash + 1) : p;
+              let next = orig;
+              for (const r of rules) {
+                if (r.type === "prefix") next = `${r.text}${next}`;
+              }
+              const newPath = dir ? `${dir}/${next}` : next;
+              return {
+                original_path: p,
+                original_name: orig,
+                new_name: next,
+                new_path: newPath,
+                status: next === orig ? "unchanged" : "ok",
+                message: null,
+              };
+            });
+          }
+          if (command === "apply_rename") {
+            mutated = true;
+            const paths: string[] = args?.paths ?? [];
+            const rules: any[] = args?.rules ?? [];
+            const records: Array<{ original: string; renamed: string }> = [];
+            for (const p of paths) {
+              const idx = items.findIndex((i) => i.path === p);
+              if (idx < 0) continue;
+              const slash = p.lastIndexOf("/");
+              const dir = slash >= 0 ? p.slice(0, slash) : "";
+              let next = items[idx].name;
+              for (const r of rules) {
+                if (r.type === "prefix") next = `${r.text}${next}`;
+              }
+              const newPath = dir ? `${dir}/${next}` : next;
+              records.push({ original: p, renamed: newPath });
+              items[idx] = { ...items[idx], name: next, path: newPath };
+            }
+            renameHistory = records;
+            return records.length;
+          }
+          if (command === "undo_rename") {
+            mutated = true;
+            const recs = renameHistory ?? [];
+            renameHistory = null;
+            for (const rec of [...recs].reverse()) {
+              const idx = items.findIndex((i) => i.path === rec.renamed);
+              if (idx < 0) continue;
+              const name = rec.original.slice(rec.original.lastIndexOf("/") + 1);
+              items[idx] = { ...items[idx], name, path: rec.original };
+            }
+            return recs.length;
+          }
+          if (command === "rename_path") {
+            mutated = true;
+            const from = String(args?.from ?? "");
+            const to = String(args?.to ?? "");
+            const idx = items.findIndex((i) => i.path === from);
+            if (idx >= 0) {
+              const name = to.slice(to.lastIndexOf("/") + 1);
+              items[idx] = { ...items[idx], name, path: to };
+            }
+            return undefined;
+          }
+          if (command === "copy_paths") {
+            mutated = true;
+            const srcs: string[] = args?.srcs ?? [];
+            const destDir = String(args?.destDir ?? "");
+            for (const s of srcs) {
+              if (cfg.partialFailPath && s === cfg.partialFailPath) {
+                throw new Error(`Copy failed for '${s}': Permission denied`);
+              }
+              const orig = items.find((i) => i.path === s);
+              if (!orig) continue;
+              let destName = orig.name;
+              let destPath = `${destDir}/${destName}`;
+              if (items.some((i) => i.path === destPath)) {
+                const dot = destName.lastIndexOf(".");
+                destName =
+                  dot > 0
+                    ? `${destName.slice(0, dot)} (copy)${destName.slice(dot)}`
+                    : `${destName} (copy)`;
+                destPath = `${destDir}/${destName}`;
+              }
+              items.push({ ...orig, name: destName, path: destPath });
+            }
+            return undefined;
+          }
+          if (command === "move_paths") {
+            mutated = true;
+            const srcs: string[] = args?.srcs ?? [];
+            const destDir = String(args?.destDir ?? "");
+            for (const s of srcs) {
+              if (cfg.partialFailPath && s === cfg.partialFailPath) {
+                throw new Error(`Move failed for '${s}': Permission denied`);
+              }
+              const idx = items.findIndex((i) => i.path === s);
+              if (idx >= 0) {
+                const destPath = `${destDir}/${items[idx].name}`;
+                items[idx] = { ...items[idx], path: destPath };
+              }
             }
             return undefined;
           }
@@ -428,4 +613,164 @@ test("load-more during in-flight post-mutation reset cannot supersede page 0 or 
     el.dispatchEvent(new Event("scroll"));
   });
   await expect(page.locator(".rt tbody")).toContainText("item-259.txt");
+});
+
+test("bulk rename and undo reconcile Search results and totals across tabs without Force Rebuild", async ({
+  page,
+}) => {
+  await setupSearchApp(page, {
+    initialItems: [
+      { name: "alpha.txt", path: "/mock/alpha.txt", is_dir: false, size: 10, mtime: 1, root_id: "r1", root_path: "/mock" },
+      { name: "beta.txt", path: "/mock/beta.txt", is_dir: false, size: 20, mtime: 1, root_id: "r1", root_path: "/mock" },
+    ],
+  });
+
+  await expect(page.locator(".rt tbody tr.row")).toHaveCount(2);
+
+  // Select both rows and send to Rename tab.
+  await page.locator(".rt tbody tr.row").nth(0).locator("input.cb").check();
+  await page.locator(".rt tbody tr.row").nth(1).locator("input.cb").check();
+  await page.getByRole("button", { name: "Send to Rename" }).click();
+
+  // Apply a prefix rule in Rename tab.
+  await page.locator('input[placeholder="Prefix"]').fill("new_");
+  const applyBtn = page.getByRole("button", { name: "Apply 2" });
+  await expect(applyBtn).toBeEnabled();
+  const statsBeforeApply = await page.evaluate(() => (window as any).__reconcileCtrl.statsCalls);
+  await applyBtn.click();
+  await expect(page.locator(".status-msg")).toContainText("Renamed 2 files.");
+  await expect
+    .poll(async () => page.evaluate(() => (window as any).__reconcileCtrl.statsCalls))
+    .toBeGreaterThan(statsBeforeApply);
+
+  // Switch back to Search tab: new names must appear immediately, old names gone.
+  await page.locator("nav.tabs button.tab").filter({ hasText: "Search" }).click();
+  await expect(page.locator(".rt tbody tr.row")).toHaveCount(2);
+  await expect(page.locator(".rt tbody")).toContainText("new_alpha.txt");
+  await expect(page.locator(".rt tbody")).toContainText("new_beta.txt");
+  await expect(page.locator(".rt tbody")).not.toContainText("/mock/alpha.txt");
+  await expect(page.locator(".status-bar")).toContainText("2 results");
+  await expect(page.locator(".status-bar")).toContainText("2 indexed");
+
+  // Also test Undo directly after Apply in Rename tab, then verify Search reflects restored names.
+  await page.locator(".rt tbody tr.row").nth(0).locator("input.cb").check();
+  await page.getByRole("button", { name: "Send to Rename" }).click();
+  await page.locator('input[placeholder="Prefix"]').fill("tmp_");
+  await expect(page.getByRole("button", { name: "Apply 1" })).toBeEnabled();
+  await page.getByRole("button", { name: "Apply 1" }).click();
+  await expect(page.locator(".status-msg")).toContainText("Renamed 1 file.");
+  const statsBeforeUndo = await page.evaluate(() => (window as any).__reconcileCtrl.statsCalls);
+  await page.getByRole("button", { name: "Undo last rename" }).click();
+  await expect(page.locator(".status-msg")).toContainText("Undid 1 rename.");
+  await expect
+    .poll(async () => page.evaluate(() => (window as any).__reconcileCtrl.statsCalls))
+    .toBeGreaterThan(statsBeforeUndo);
+
+  await page.locator("nav.tabs button.tab").filter({ hasText: "Search" }).click();
+  await expect(page.locator(".rt tbody")).toContainText("new_alpha.txt");
+  await expect(page.locator(".rt tbody")).not.toContainText("tmp_new_alpha.txt");
+  expect(await page.evaluate(() => (window as any).__reconcileCtrl.scanStarts)).toBe(0);
+});
+
+test("Disk Usage copy collision, partial move failure, and rename refresh stats and Search", async ({
+  page,
+}) => {
+  await setupSearchApp(page, {
+    initialItems: [
+      { name: "doc.txt", path: "/mock/doc.txt", is_dir: false, size: 12, mtime: 1, root_id: "r1", root_path: "/mock" },
+      { name: "locked.txt", path: "/mock/locked.txt", is_dir: false, size: 15, mtime: 1, root_id: "r1", root_path: "/mock" },
+      { name: "sub", path: "/mock/sub", is_dir: true, size: 0, mtime: 1, root_id: "r1", root_path: "/mock" },
+    ],
+    partialFailPath: "/mock/locked.txt",
+    diskRootInfo: {
+      path: "/mock",
+      name: "mock",
+      children: [],
+    },
+  });
+
+  await expect(page.locator(".rt tbody tr.row")).toHaveCount(3);
+  await page.locator("nav.tabs button.tab").filter({ hasText: "Disk Usage" }).click();
+  await expect(page.locator("table.du tbody tr.row")).toHaveCount(3);
+
+  // 1. Copy doc.txt and paste into /mock -> collision creates doc (copy).txt, stats refresh!
+  const statsBeforeCopy = await page.evaluate(() => (window as any).__reconcileCtrl.statsCalls);
+  await page.locator("table.du tbody tr.row").filter({ hasText: "doc.txt" }).click({ button: "right" });
+  await page.locator(".ctx-menu button").filter({ hasText: /^Copy$/ }).click();
+  await page.locator("table.du tbody tr.row").filter({ hasText: "doc.txt" }).click({ button: "right" });
+  await page.locator(".ctx-menu button").filter({ hasText: /^Paste$/ }).click();
+  await expect
+    .poll(async () => page.evaluate(() => (window as any).__reconcileCtrl.statsCalls))
+    .toBeGreaterThan(statsBeforeCopy);
+
+  // 2. Rename doc.txt -> renamed.txt in Disk Usage.
+  const statsBeforeRename = await page.evaluate(() => (window as any).__reconcileCtrl.statsCalls);
+  await page.locator("table.du tbody tr.row .name-text", { hasText: /^doc\.txt$/ }).click({ button: "right" });
+  await page.locator(".ctx-menu button").filter({ hasText: "Rename…" }).click();
+  await page.locator(".rename-dialog input.rd-input").fill("renamed.txt");
+  await page.locator(".rename-dialog button").filter({ hasText: /^Rename$/ }).click();
+  await expect
+    .poll(async () => page.evaluate(() => (window as any).__reconcileCtrl.statsCalls))
+    .toBeGreaterThan(statsBeforeRename);
+
+  // 3. Cut renamed.txt + locked.txt and paste into sub -> partial move error dialog still shown,
+  // stats STILL refreshed!
+  const statsBeforeMove = await page.evaluate(() => (window as any).__reconcileCtrl.statsCalls);
+  await page.locator("table.du tbody tr.row").filter({ hasText: "renamed.txt" }).locator("input.cb").check();
+  await page.locator("table.du tbody tr.row").filter({ hasText: "locked.txt" }).locator("input.cb").check();
+  await page.locator("table.du tbody tr.row .name-text", { hasText: /^renamed\.txt$/ }).click({ button: "right" });
+  await page.locator(".ctx-menu button").filter({ hasText: "Cut 2 items" }).click();
+  await page.locator("table.du tbody tr.row .name-text", { hasText: /^sub$/ }).click({ button: "right" });
+  await page.locator(".ctx-menu button").filter({ hasText: /^Paste$/ }).click();
+
+  await expect(page.getByRole("dialog")).toContainText("Permission denied");
+  await page.getByRole("dialog").getByRole("button", { name: "OK" }).click();
+  await expect
+    .poll(async () => page.evaluate(() => (window as any).__reconcileCtrl.statsCalls))
+    .toBeGreaterThan(statsBeforeMove);
+
+  // Switch back to Search: doc (copy).txt, /mock/sub/renamed.txt, /mock/locked.txt, /mock/sub (4 items)!
+  await page.locator("nav.tabs button.tab").filter({ hasText: "Search" }).click();
+  await expect(page.locator(".status-bar")).toContainText("4 results");
+  await expect(page.locator(".status-bar")).toContainText("4 indexed");
+  await expect(page.locator(".rt tbody")).toContainText("doc (copy).txt");
+  await expect(page.locator(".rt tbody")).toContainText("/mock/sub/renamed.txt");
+  await expect(page.locator(".rt tbody")).toContainText("locked.txt");
+  expect(await page.evaluate(() => (window as any).__reconcileCtrl.scanStarts)).toBe(0);
+});
+
+test("stale out-of-order get_index_stats response cannot regress post-mutation totals", async ({
+  page,
+}) => {
+  await setupSearchApp(page, {
+    initialItems: [
+      { name: "first.txt", path: "/mock/first.txt", is_dir: false, size: 10, mtime: 1, root_id: "r1", root_path: "/mock" },
+      { name: "second.txt", path: "/mock/second.txt", is_dir: false, size: 20, mtime: 1, root_id: "r1", root_path: "/mock" },
+    ],
+    holdFirstStats: true,
+  });
+
+  await expect(page.locator(".rt tbody tr.row")).toHaveCount(2);
+  await expect(page.locator(".status-bar")).toContainText("2 indexed");
+
+  // Trigger a slow get_index_stats (capturing total=2) while we mutate immediately after.
+  // Clicking Locations triggers refreshIndexStats via delete below; first wait for boot stats hold.
+  await expect
+    .poll(async () => page.evaluate(() => Boolean((window as any).__reconcileCtrl.resolveHeldStats)))
+    .toBe(true);
+
+  // Delete first.txt: post-mutation refreshIndexStats resolves immediately with total=1.
+  await page.locator(".rt tbody tr.row").filter({ hasText: "first.txt" }).click();
+  await page.keyboard.press("Delete");
+  await page.getByRole("dialog").getByRole("button", { name: "Move to Trash" }).click();
+
+  await expect(page.locator(".status-bar")).toContainText("1 results");
+  await expect(page.locator(".status-bar")).toContainText("1 indexed");
+
+  // Now release the earlier held get_index_stats response (total=2); status bar MUST stay at 1 indexed!
+  await page.evaluate(() => (window as any).__reconcileCtrl.resolveHeldStats?.());
+  await page.waitForTimeout(150);
+
+  await expect(page.locator(".status-bar")).toContainText("1 results");
+  await expect(page.locator(".status-bar")).toContainText("1 indexed");
 });

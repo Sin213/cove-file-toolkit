@@ -66,6 +66,54 @@ export function getIndexState(): IndexJob {
   return indexState;
 }
 
+// Per-resource monotonic request guards so overlapping async refreshes
+// (mutations, tab switches, watchdog polls, scan completions) never overwrite
+// a fresher snapshot of one resource with a stale response, while keeping
+// stats, cacheInfo, and rootViews independent.
+let statsReqSeq = 0;
+let cacheInfoReqSeq = 0;
+let rootViewsReqSeq = 0;
+
+async function fetchStatsOrdered(): Promise<void> {
+  const seq = ++statsReqSeq;
+  try {
+    const stats = await getIndexStats();
+    if (seq === statsReqSeq) {
+      indexState.stats = stats;
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function refreshIndexCacheInfo(): Promise<CacheInfo | null> {
+  const seq = ++cacheInfoReqSeq;
+  try {
+    const info = await getCacheInfo();
+    if (seq === cacheInfoReqSeq) {
+      indexState.cacheInfo = info;
+    }
+    return indexState.cacheInfo;
+  } catch {
+    if (seq === cacheInfoReqSeq) {
+      indexState.cacheInfo = null;
+    }
+    return indexState.cacheInfo;
+  }
+}
+
+async function fetchRootViewsOrdered(): Promise<void> {
+  const seq = ++rootViewsReqSeq;
+  try {
+    const roots = await getIndexRoots();
+    if (seq === rootViewsReqSeq) {
+      indexState.rootViews = roots;
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 // ---------- Disk usage global state ----------
 export type DiskStatus = "idle" | "scanning" | "ready" | "error" | "cancelled";
 
@@ -213,15 +261,9 @@ export async function initScanListeners(): Promise<void> {
         ...indexState.ignoredJobIds,
         id,
       ]);
-      try {
-        indexState.stats = await getIndexStats();
-        indexState.cacheInfo = await getCacheInfo();
-        indexState.rootViews = await getIndexRoots();
-        indexState.prevTotal =
-          (indexState.stats?.total ?? 0) || indexState.prevTotal;
-      } catch {
-        /* ignore */
-      }
+      await refreshIndexStats();
+      indexState.prevTotal =
+        (indexState.stats?.total ?? 0) || indexState.prevTotal;
     }),
   );
   unlisteners.push(
@@ -555,21 +597,28 @@ export async function cancelIndexScan(): Promise<void> {
  * fast scan finishing before listener was wired). Never starts a scan.
  */
 export async function syncIndexScanState(): Promise<void> {
+  const statsSeq = ++statsReqSeq;
+  const rootsSeq = ++rootViewsReqSeq;
   let s;
   try {
     s = await getIndexScanState();
   } catch {
     return;
   }
-  // Always refresh stats from the snapshot — they're authoritative.
-  indexState.stats = {
-    total: s.total,
-    files: s.files,
-    dirs: s.dirs,
-    roots: s.roots,
-    indexed_at: s.indexed_at,
-  };
-  if (s.root_views) indexState.rootViews = s.root_views;
+  // Always refresh stats from the snapshot — guarded per-resource so a slow
+  // sync cannot overwrite a fresher post-mutation refresh.
+  if (statsSeq === statsReqSeq) {
+    indexState.stats = {
+      total: s.total,
+      files: s.files,
+      dirs: s.dirs,
+      roots: s.roots,
+      indexed_at: s.indexed_at,
+    };
+  }
+  if (s.root_views && rootsSeq === rootViewsReqSeq) {
+    indexState.rootViews = s.root_views;
+  }
 
   if (s.is_running) {
     // If the backend's active job is one we've already cancelled/finished
@@ -610,29 +659,19 @@ export async function syncIndexScanState(): Promise<void> {
       indexState.jobId = null;
       indexState.error = "";
       indexState.progress = null;
-      indexState.status = s.total > 0 ? "ready" : "idle";
+      indexState.status = (indexState.stats?.total ?? s.total) > 0 ? "ready" : "idle";
       stopIndexWatchdog();
-      try {
-        indexState.cacheInfo = await getCacheInfo();
-      } catch {
-        /* ignore */
-      }
+      await refreshIndexCacheInfo();
     } else if (
       indexState.status === "idle" &&
-      s.total > 0 &&
-      indexState.stats &&
-      indexState.stats.total > 0
+      (indexState.stats?.total ?? 0) > 0
     ) {
       // Backend has data but we never picked it up — surface as ready.
       indexState.status = "ready";
     }
     // Even if we already think we're ready, refresh cache info so the
     // status bar reflects the latest indexed_at/roots.
-    try {
-      indexState.cacheInfo = await getCacheInfo();
-    } catch {
-      /* ignore */
-    }
+    await refreshIndexCacheInfo();
   }
 }
 
@@ -670,11 +709,7 @@ export async function startIndexAllRoots(): Promise<void> {
 }
 
 export async function refreshIndexRoots(): Promise<void> {
-  try {
-    indexState.rootViews = await getIndexRoots();
-  } catch {
-    /* ignore */
-  }
+  await fetchRootViewsOrdered();
 }
 
 export async function tryLoadCache(): Promise<boolean> {
@@ -698,9 +733,7 @@ export async function tryLoadCache(): Promise<boolean> {
       indexState.status = "idle";
       return false;
     }
-    indexState.stats = await getIndexStats();
-    indexState.cacheInfo = await getCacheInfo();
-    indexState.rootViews = await getIndexRoots();
+    await refreshIndexStats();
     if ((indexState.stats?.total ?? 0) === 0) {
       indexState.status = "idle";
       return false;
@@ -714,13 +747,11 @@ export async function tryLoadCache(): Promise<boolean> {
 }
 
 export async function refreshIndexStats(): Promise<void> {
-  try {
-    indexState.stats = await getIndexStats();
-    indexState.cacheInfo = await getCacheInfo();
-    indexState.rootViews = await getIndexRoots();
-  } catch {
-    /* ignore */
-  }
+  await Promise.all([
+    fetchStatsOrdered(),
+    refreshIndexCacheInfo(),
+    fetchRootViewsOrdered(),
+  ]);
 }
 
 /**
@@ -744,19 +775,16 @@ export async function resetIndexAfterCacheClear(): Promise<void> {
   indexState.error = "";
   indexState.progress = null;
   indexState.complete = null;
+  statsReqSeq++;
+  cacheInfoReqSeq++;
+  rootViewsReqSeq++;
   indexState.cacheInfo = null;
   indexState.stats = null;
   indexState.prevTotal = 0;
   // Pull authoritative numbers from the backend so any view that reads
   // stats/rootViews/cacheInfo (Settings, Search, Disk Usage status bar)
   // sees the post-clear zero state without an app restart.
-  try {
-    indexState.stats = await getIndexStats();
-    indexState.cacheInfo = await getCacheInfo();
-    indexState.rootViews = await getIndexRoots();
-  } catch {
-    /* ignore */
-  }
+  await refreshIndexStats();
 }
 
 // ---------- Disk usage actions ----------
