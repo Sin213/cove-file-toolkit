@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
+test.use({ locale: "en-US" });
+
 interface MockItem {
   name: string;
   path: string;
@@ -12,6 +14,7 @@ interface MockItem {
 
 interface MockControl {
   searchCalls: number;
+  pagedSearchRequests: number[];
   page1Calls: number;
   statsCalls: number;
   rootsCalls: number;
@@ -26,6 +29,7 @@ async function setupSearchApp(
   page: Page,
   config: {
     initialItems: MockItem[];
+    pagedSearchTotal?: number;
     partialFailPath?: string;
     holdSearchQuery?: string;
     holdLoadMorePage?: number;
@@ -49,6 +53,7 @@ async function setupSearchApp(
 
     const ctrl: MockControl = {
       searchCalls: 0,
+      pagedSearchRequests: [],
       page1Calls: 0,
       statsCalls: 0,
       rootsCalls: 0,
@@ -72,9 +77,10 @@ async function setupSearchApp(
 
     const statsSnapshot = () => {
       const dirs = items.filter((i) => i.is_dir).length;
-      const files = items.length - dirs;
+      const total = cfg.pagedSearchTotal ?? items.length;
+      const files = total - dirs;
       return {
-        total: items.length,
+        total,
         files,
         dirs,
         roots: ["/mock"],
@@ -222,6 +228,25 @@ async function setupSearchApp(
             const pageNum = Number(args?.page ?? 0);
             if (pageNum === 1) ctrl.page1Calls++;
             const pageSize = Number(args?.pageSize ?? 250);
+            if (cfg.pagedSearchTotal !== undefined && q === "item-") {
+              ctrl.pagedSearchRequests.push(pageNum);
+              const cap = 50_000;
+              const page = Math.min(pageNum, Math.floor((cap - 1) / pageSize));
+              const start = page * pageSize;
+              const end = Math.min(start + pageSize, cfg.pagedSearchTotal, cap);
+              return {
+                items: Array.from({ length: end - start }, (_, i) => {
+                  const name = `item-${start + i}.txt`;
+                  return {
+                    name, path: `/mock/${name}`, is_dir: false, size: 10, mtime: 1,
+                    root_id: "r1", root_path: "/mock",
+                  };
+                }),
+                total: cfg.pagedSearchTotal,
+                page,
+                page_size: pageSize,
+              };
+            }
             const snapshot = items
               .filter(
                 (i) =>
@@ -774,3 +799,56 @@ test("stale out-of-order get_index_stats response cannot regress post-mutation t
   await expect(page.locator(".status-bar")).toContainText("1 results");
   await expect(page.locator(".status-bar")).toContainText("1 indexed");
 });
+
+for (const total of [260, 120_000]) {
+  test(`search pagination stops at the retrievable total for ${total} matches`, async ({ page }) => {
+    test.setTimeout(60_000);
+    await setupSearchApp(page, { initialItems: [], pagedSearchTotal: total });
+    const notice = page.getByTestId("search-limit-notice");
+    await expect(notice).toHaveAttribute("role", "status");
+    await expect(notice).toBeEmpty();
+
+    // Keep the virtualized window small during the full pagination run.
+    await page.addStyleTag({ content: ".rt-wrap { max-height: 144px; }" });
+    await page.locator(".search-input").fill("item-");
+    await expect(page.locator(".status-bar")).toContainText(`${total.toLocaleString("en-US")} results`);
+
+    if (total > 50_000) {
+      await expect(notice).toBeVisible();
+      await expect(notice).toHaveText(
+        "Showing the first 50,000 of 120,000 matches. Narrow your search (more specific text or a filter) to see the rest.",
+      );
+    } else {
+      await expect(notice).toBeEmpty();
+      await expect(notice).toBeHidden();
+    }
+
+    const table = page.locator(".rt-wrap");
+    const expectedRows = Math.min(total, 50_000);
+    const expectedPages = Math.ceil(expectedRows / 250);
+    await table.evaluate(async (el, maxScrolls) => {
+      const ctrl: MockControl = (window as any).__reconcileCtrl;
+      let idleScrolls = 0;
+      for (let i = 0; i < maxScrolls && idleScrolls < 3; i++) {
+        const before = ctrl.searchCalls;
+        el.scrollTop = el.scrollHeight;
+        el.dispatchEvent(new Event("scroll"));
+        await new Promise<void>((resolve) => requestIdleCallback(() => resolve(), { timeout: 100 }));
+        idleScrolls = ctrl.searchCalls === before ? idleScrolls + 1 : 0;
+      }
+    }, expectedPages + 3);
+
+    const lastRow = table.locator("tbody tr.row").last();
+    await expect(lastRow.locator("td.path")).toHaveText(`/mock/item-${expectedRows - 1}.txt`);
+
+    // The partial-selection tooltip counts rows, and Select All counts unique paths.
+    const header = table.locator("thead th.check");
+    await lastRow.locator("input.cb").check();
+    await expect(header).toHaveAttribute("title", `1 of ${expectedRows} selected`);
+    await header.locator("input.cb").check();
+    await expect(page.locator(".sel-count")).toHaveText(`${expectedRows} selected`);
+
+    const requests = await page.evaluate(() => (window as any).__reconcileCtrl.pagedSearchRequests);
+    expect(requests).toEqual(Array.from({ length: expectedPages }, (_, i) => i));
+  });
+}

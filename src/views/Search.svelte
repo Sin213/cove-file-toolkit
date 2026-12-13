@@ -71,6 +71,9 @@
   let totalResults = $state(0);
   let currentPage = $state(0);
   const PAGE_SIZE = 250;
+  // Keep in sync with MAX_TOP_K in src-tauri/src/search.rs.
+  const RETRIEVABLE_CAP = 50_000;
+  let reachableResults = $derived(Math.min(totalResults, RETRIEVABLE_CAP));
 
   let selectedPaths = $state(new Set<string>());
   let activeIndex = $state(-1);
@@ -190,6 +193,7 @@
         clearSelection();
       } else {
         if (resultsGen !== baseGen) return;
+        if (res.page !== targetPage) return;
         results = [...results, ...res.items];
         currentPage = res.page;
       }
@@ -222,7 +226,7 @@
   }
 
   function onLoadMore() {
-    if (resetInFlight || loadingMore || resultsGen === 0 || results.length >= totalResults) return;
+    if (resetInFlight || loadingMore || resultsGen === 0 || results.length >= reachableResults) return;
     doSearch(false);
   }
 
@@ -1057,10 +1061,21 @@
   {/if}
 
   <!-- Results -->
+  <!-- Keep the live region mounted so assistive technology can announce updates. -->
+  <div
+    class:search-limit={totalResults > RETRIEVABLE_CAP}
+    data-testid="search-limit-notice"
+    role="status"
+  >
+    {#if totalResults > RETRIEVABLE_CAP}
+      Showing the first {RETRIEVABLE_CAP.toLocaleString()} of {totalResults.toLocaleString()} matches.
+      Narrow your search (more specific text or a filter) to see the rest.
+    {/if}
+  </div>
   {#if (idx.status === "ready" || (idx.stats?.total ?? 0) > 0) && results.length > 0}
     <ResultsTable
       items={results}
-      total={totalResults}
+      total={reachableResults}
       {sortField}
       {sortAsc}
       {onSort}
@@ -1474,6 +1489,14 @@
     color: var(--accent-strong);
     font-weight: 600;
     margin-right: auto;
+  }
+
+  .search-limit {
+    padding: 8px 12px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12px;
   }
 
   .empty {
