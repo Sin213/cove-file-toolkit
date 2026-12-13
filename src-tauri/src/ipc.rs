@@ -213,7 +213,7 @@ async fn start_scan(
                         None,
                     ));
                     if published {
-                        let _ = app.emit("index.complete", summary);
+                        let _ = app.emit("index:complete", summary);
                     } else {
                         eprintln!(
                             "[index] dropped completion for replaced/cancelled job_id={}",
@@ -253,7 +253,7 @@ async fn start_scan(
                     }
                 });
                 let _ = app.emit(
-                    "index.error",
+                    "index:error",
                     serde_json::json!({ "job_id": jid, "error": e }),
                 );
             }
@@ -970,7 +970,7 @@ pub async fn scan_disk_usage(
                             s.final_summary = Some(summary.clone());
                         }
                     }
-                    let _ = app.emit("diskusage.complete", summary);
+                    let _ = app.emit("diskusage:complete", summary);
                 } else {
                     eprintln!(
                         "[diskusage] dropped completion for replaced/cancelled job_id={}",
@@ -992,7 +992,7 @@ pub async fn scan_disk_usage(
                     }
                 }
                 let _ = app.emit(
-                    "diskusage.error",
+                    "diskusage:error",
                     serde_json::json!({ "job_id": jid, "error": e }),
                 );
             }
@@ -1011,7 +1011,7 @@ pub async fn scan_disk_usage(
                     s.message = format!("Scan crashed: {msg}");
                 }
                 let _ = app.emit(
-                    "diskusage.error",
+                    "diskusage:error",
                     serde_json::json!({ "job_id": jid, "error": format!("Scan crashed: {msg}") }),
                 );
             }

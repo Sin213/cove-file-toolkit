@@ -746,7 +746,7 @@ where
 }
 
 /// Tauri-bound wrapper. Forwards `ProgressSnapshot` updates to the shared
-/// state and to `diskusage.progress` events. The expensive work happens
+/// state and to `diskusage:progress` events. The expensive work happens
 /// inside `scan_disk_usage_inner`.
 pub fn scan_disk_usage(
     root: &str,
@@ -804,7 +804,7 @@ pub fn scan_disk_usage(
             };
         });
         let _ = app_for_cb.emit(
-            "diskusage.progress",
+            "diskusage:progress",
             DiskUsageProgress {
                 job_id: job_id_for_cb.clone(),
                 files_found: snap.files,

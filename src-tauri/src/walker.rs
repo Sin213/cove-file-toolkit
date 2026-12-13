@@ -504,7 +504,7 @@ pub fn walk_directories(
 
             if last_emit.elapsed().as_millis() >= 100 {
                 let _ = app.emit(
-                    "index.progress",
+                    "index:progress",
                     ScanProgress {
                         job_id: job_id.clone(),
                         files_found: file_count.load(Ordering::Relaxed),

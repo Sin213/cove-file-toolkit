@@ -224,7 +224,7 @@ export async function initScanListeners(): Promise<void> {
   listenersInited = true;
 
   unlisteners.push(
-    await listen<ScanProgress>("index.progress", (e) => {
+    await listen<ScanProgress>("index:progress", (e) => {
       const id = e.payload.job_id;
       // Drop stale events from jobs we've cancelled or that already
       // completed — without this guard, a late progress event flips the
@@ -239,7 +239,7 @@ export async function initScanListeners(): Promise<void> {
     }),
   );
   unlisteners.push(
-    await listen<ScanComplete>("index.complete", async (e) => {
+    await listen<ScanComplete>("index:complete", async (e) => {
       const id = e.payload.job_id;
       if (indexState.ignoredJobIds.has(id)) return;
       // Identity guard: don't apply a result for a scan that's been
@@ -267,7 +267,7 @@ export async function initScanListeners(): Promise<void> {
     }),
   );
   unlisteners.push(
-    await listen<{ job_id: string; error: string }>("index.error", (e) => {
+    await listen<{ job_id: string; error: string }>("index:error", (e) => {
       const id = e.payload?.job_id;
       if (id && indexState.ignoredJobIds.has(id)) return;
       if (indexState.jobId && id && id !== indexState.jobId) return;
@@ -286,7 +286,7 @@ export async function initScanListeners(): Promise<void> {
   );
 
   unlisteners.push(
-    await listen<DiskUsageProgress>("diskusage.progress", (e) => {
+    await listen<DiskUsageProgress>("diskusage:progress", (e) => {
       const id = e.payload.job_id;
       if (diskState.ignoredJobIds.has(id)) return;
       // If we already know our active jobId and this is a different scan,
@@ -300,7 +300,7 @@ export async function initScanListeners(): Promise<void> {
     }),
   );
   unlisteners.push(
-    await listen<DiskUsageComplete>("diskusage.complete", async (e) => {
+    await listen<DiskUsageComplete>("diskusage:complete", async (e) => {
       const id = e.payload.job_id;
       if (diskState.ignoredJobIds.has(id)) return;
       if (diskState.jobId && id !== diskState.jobId) return;
@@ -343,7 +343,7 @@ export async function initScanListeners(): Promise<void> {
     }),
   );
   unlisteners.push(
-    await listen<{ job_id: string; error: string }>("diskusage.error", (e) => {
+    await listen<{ job_id: string; error: string }>("diskusage:error", (e) => {
       const id = e.payload?.job_id;
       if (id && diskState.ignoredJobIds.has(id)) return;
       if (diskState.jobId && id && id !== diskState.jobId) return;
@@ -360,7 +360,7 @@ export async function initScanListeners(): Promise<void> {
 // ---- Index watchdog ---------------------------------------------------------
 // Defensive reconciliation: while the UI thinks a scan is running, poll the
 // backend's authoritative state on an interval. The backend's worker can
-// drop its `index.complete` emission when its job got replaced or cancelled
+// drop its `index:complete` emission when its job got replaced or cancelled
 // mid-flight (publish_guard re-validate fails, or the `still_active` check
 // fails). When that happens the frontend has no event to act on and would
 // otherwise be stuck on "Indexing — Starting…" until the user hits Cancel
@@ -392,7 +392,7 @@ export function stopIndexWatchdog(): void {
 // ---- Disk usage watchdog ----------------------------------------------------
 // Defensive reconciliation: while the UI thinks a scan is running, poll the
 // backend's authoritative state on an interval. If the backend reports the
-// scan finished but our event-driven path missed the diskusage.complete event
+// scan finished but our event-driven path missed the diskusage:complete event
 // (dropped event, listener race, slow JS event loop, the user reload race),
 // the watchdog hydrates the result and exits scanning state. The interval
 // auto-stops when status is no longer "scanning".
@@ -569,7 +569,7 @@ export async function startIndexScan(roots: string[]): Promise<void> {
   setTimeout(() => {
     syncIndexScanState().catch(() => {});
   }, 50);
-  // Defensive watchdog: if the backend later drops its index.complete
+  // Defensive watchdog: if the backend later drops its index:complete
   // emission (replaced/cancelled job whose still_active re-check fails),
   // the listener never fires. Without this the UI stays on "Indexing —
   // Starting…" until the user hits Cancel or switches tabs. The watchdog
@@ -625,7 +625,7 @@ export async function syncIndexScanState(): Promise<void> {
     // locally, treat it as terminal. The backend is mid-unwind; do NOT
     // resurrect it as active indexing — the user already cancelled, or
     // we already applied its completion. Leave the UI in its current
-    // ready/cancelled state. The forthcoming index.error/index.complete
+    // ready/cancelled state. The forthcoming index:error/index:complete
     // for this job will be filtered by the listeners (ignoredJobIds).
     if (
       s.current_job_id &&
@@ -646,7 +646,7 @@ export async function syncIndexScanState(): Promise<void> {
         indexState.status = "indexing";
       }
       // We adopted (or confirmed) an active backend scan. Make sure the
-      // watchdog is running so a later dropped index.complete (replaced/
+      // watchdog is running so a later dropped index:complete (replaced/
       // cancelled job) still recovers the UI without a tab switch. The
       // start fast-paths cover user-initiated scans; this covers reload
       // and Search-tab activation while a scan was already in flight.
