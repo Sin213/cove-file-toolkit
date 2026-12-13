@@ -84,6 +84,16 @@
     Math.max(0, items.length * ROW_HEIGHT - visibleEnd * ROW_HEIGHT),
   );
 
+  $effect(() => {
+    const count = items.length;
+    if (!container || count === 0 || visibleStart < count) return;
+
+    // A stale window can leave only the top spacer. Return to the first
+    // results, away from the pagination threshold.
+    scrollTop = 0;
+    container.scrollTop = 0;
+  });
+
   function indicator(field: string): string {
     if (field !== sortField) return "";
     return sortAsc ? " ▲" : " ▼";
