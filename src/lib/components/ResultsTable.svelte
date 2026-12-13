@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     formatSize,
     formatDate,
@@ -123,7 +124,11 @@
   }
 
   $effect(() => {
-    if (activeIndex >= 0 && activeIndex < items.length) scrollIntoView(activeIndex);
+    const index = activeIndex;
+    // Appending pages should keep the current scroll position.
+    untrack(() => {
+      if (index >= 0 && index < items.length) scrollIntoView(index);
+    });
   });
 </script>
 

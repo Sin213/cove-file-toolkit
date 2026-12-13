@@ -230,6 +230,37 @@ test("appending the next search page preserves the visible position", async ({ p
   });
 });
 
+test("appending search results keeps the viewport away from the active row", async ({ page }) => {
+  const { query, table } = await openSearch(page, 500, true);
+  const selectedPath = "/mock/item-0003.txt";
+  await table.getByText(selectedPath, { exact: true }).click();
+  await expect(table.locator("tr.active.selected td.path")).toHaveText(selectedPath);
+
+  await scrollTable(table, "bottom");
+  await page.waitForFunction(() => Boolean((window as MockWindow).__releaseSearchPage));
+  const before = await readViewport(table);
+  expect(before.scrollTop).toBeGreaterThan(5_000);
+
+  await page.evaluate(() => (window as MockWindow).__releaseSearchPage?.());
+  await expect.poll(async () => (await readViewport(table)).maxScrollTop)
+    .toBeGreaterThan(before.maxScrollTop + 5_000);
+  const after = await readViewport(table);
+  expect(Math.abs(after.scrollTop - before.scrollTop)).toBeLessThanOrEqual(30);
+  await expect(table.getByText("/mock/item-0250.txt", { exact: true })).toBeAttached();
+
+  const activePath = table.locator("tr.active td.path");
+  const nextPath = "/mock/item-0004.txt";
+  await query.press("ArrowDown");
+  await expect(activePath).toHaveText(nextPath);
+  await expect.poll(async () => (await readViewport(table)).fullyVisiblePaths).toContain(nextPath);
+
+  await scrollTable(table, "bottom");
+  expect((await readViewport(table)).fullyVisiblePaths).not.toContain(selectedPath);
+  await query.press("ArrowUp");
+  await expect(activePath).toHaveText(selectedPath);
+  await expect.poll(async () => (await readViewport(table)).fullyVisiblePaths).toContain(selectedPath);
+});
+
 test("a smaller search keeps its scroll position when the window is still valid", async ({ page }) => {
   const { query, status, table } = await openSearch(page, 260);
   await scrollTable(table, 384);
