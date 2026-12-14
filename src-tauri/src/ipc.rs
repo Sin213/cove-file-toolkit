@@ -3706,8 +3706,8 @@ mod index01_reconciliation_tests {
 
         let (_, all_paths) = search_paths(&state, "");
         assert!(!all_paths.iter().any(|p| p.ends_with("trash-me.txt")));
-        assert!(!all_paths.iter().any(|p| p.ends_with("/project")));
-        assert!(!all_paths.iter().any(|p| p.contains("/project/")));
+        assert!(!all_paths.iter().any(|p| p.replace(std::path::MAIN_SEPARATOR, "/").ends_with("/project")));
+        assert!(!all_paths.iter().any(|p| p.replace(std::path::MAIN_SEPARATOR, "/").contains("/project/")));
         assert!(all_paths.contains(&sibling.to_string_lossy().to_string()));
         assert!(all_paths.contains(&env.root_dir.join("project-backup").to_string_lossy().to_string()));
         // Removed: trash-me.txt, project, project/sub, project/sub/deep.txt (4 items)
@@ -4922,6 +4922,9 @@ mod index02_reconciliation_tests {
     }
 
     fn search_hits(state: &AppState, query: &str) -> Vec<crate::index::SearchHit> {
+        // Windows index paths use native separators, and Search does not normalize '/' queries.
+        // Fixtures must therefore use native separators.
+        let query = query.replace('/', &std::path::MAIN_SEPARATOR.to_string());
         let idx = state.index.blocking_read();
         let settings = state.settings.blocking_read();
         let enabled: HashSet<String> = settings
@@ -4932,7 +4935,7 @@ mod index02_reconciliation_tests {
             .collect();
         run_search(
             &idx,
-            query,
+            &query,
             &SearchFilters::default(),
             &SearchSort::default(),
             0,
@@ -5003,7 +5006,7 @@ mod index02_reconciliation_tests {
         let old_dir = env.root_dir.join("project");
         let old_child = old_dir.join("sub/deep.txt");
         let new_dir = env.root_dir.join("renamed_project");
-        let sibling = env.root_dir.join("project-backup/stay.txt");
+        let sibling = env.root_dir.join("project-backup").join("stay.txt");
 
         fs::create_dir_all(old_child.parent().unwrap()).unwrap();
         fs::create_dir_all(sibling.parent().unwrap()).unwrap();
@@ -5055,10 +5058,13 @@ mod index02_reconciliation_tests {
         .unwrap();
         assert!(!search_paths(&state, "project")
             .iter()
-            .any(|p| p.ends_with("/project") || p.contains("/project/")));
+            .any(|p| {
+                let p = p.replace(std::path::MAIN_SEPARATOR, "/");
+                p.ends_with("/project") || p.contains("/project/")
+            }));
         assert_eq!(
             search_paths(&state, "renamed_project/sub/deep.txt"),
-            vec![new_dir.join("sub/deep.txt").to_string_lossy().to_string()]
+            vec![new_dir.join("sub").join("deep.txt").to_string_lossy().to_string()]
         );
         assert_eq!(
             search_paths(&state, "project-backup/stay.txt"),
@@ -5263,7 +5269,7 @@ mod index02_reconciliation_tests {
         );
         assert_eq!(
             search_paths(&state, "dst/pkg/leaf.txt"),
-            vec![dst_dir.join("pkg/leaf.txt").to_string_lossy().to_string()]
+            vec![dst_dir.join("pkg").join("leaf.txt").to_string_lossy().to_string()]
         );
 
         // 2. Partial batch failure: item 0 publishes `doc (copy 2).txt`, item 1 fails.
@@ -5739,7 +5745,7 @@ mod index02_reconciliation_tests {
             let idx_r = state.index.blocking_read();
             let all: Vec<String> = (0..idx_r.len()).map(|i| idx_r.get_hit(i).path).collect();
             assert!(
-                !all.iter().any(|p| p.ends_with("sub_root/item.txt")),
+                !all.iter().any(|p| p.replace(std::path::MAIN_SEPARATOR, "/").ends_with("sub_root/item.txt")),
                 "source removal must still remove from disabled root: {all:?}"
             );
         }
@@ -5890,7 +5896,10 @@ mod index02_reconciliation_tests {
         assert_eq!(renamed_count, 4);
         assert!(!search_paths(&state, "old_folder")
             .iter()
-            .any(|p| p.ends_with("/old_folder") || p.contains("/old_folder/")));
+            .any(|p| {
+                let p = p.replace(std::path::MAIN_SEPARATOR, "/");
+                p.ends_with("/old_folder") || p.contains("/old_folder/")
+            }));
         assert_eq!(search_paths(&state, "pre_old_folder/kid.txt").len(), 1);
         assert_eq!(search_paths(&state, "pre_1.txt").len(), 1);
         assert!(search_paths(&state, "batch/1.txt").is_empty());
@@ -6812,7 +6821,7 @@ mod index02_reconciliation_tests {
         assert_eq!(
             run_search(
                 &reloaded,
-                "staged_dir/nested.txt",
+                &format!("staged_dir{}nested.txt", std::path::MAIN_SEPARATOR),
                 &SearchFilters::default(),
                 &SearchSort::default(),
                 0,
@@ -6947,7 +6956,7 @@ mod index02_reconciliation_tests {
 
         let hits: Vec<crate::index::SearchHit> = (0..idx.len()).map(|i| idx.get_hit(i)).collect();
         let by_path = |p: &str| -> Vec<&crate::index::SearchHit> {
-            hits.iter().filter(|h| h.path == p).collect()
+            hits.iter().filter(|h| h.path.replace(std::path::MAIN_SEPARATOR, "/") == p).collect()
         };
 
         assert_eq!(by_path("/root/dir").len(), 1);
