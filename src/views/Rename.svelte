@@ -193,6 +193,7 @@
       canUndo = false;
     } catch (e) {
       statusMessage = `Undo error: ${e}`;
+      canUndo = false;
     } finally {
       await refreshIndexStats().catch(() => {});
     }
@@ -506,7 +507,10 @@
         {applying ? "Applying…" : `Apply ${okCount}`}
       </button>
       {#if statusMessage}
-        <span class="status-msg" class:err={statusMessage.startsWith("Error")}
+        <span
+          class="status-msg"
+          class:err={statusMessage.startsWith("Error") ||
+            statusMessage.startsWith("Undo error")}
           >{statusMessage}</span
         >
       {/if}

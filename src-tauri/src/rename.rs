@@ -1001,12 +1001,25 @@ pub(crate) fn undo_rename_outcome_with(
     let mut applied = Vec::new();
     for record in records.iter().rev() {
         before_step(record);
-        match std::fs::rename(&record.renamed, &record.original) {
+        match atomic_rename_no_replace(Path::new(&record.renamed), Path::new(&record.original)) {
             Ok(()) => applied.push(record.clone()),
-            Err(e) => {
+            Err(error) => {
+                let reason = match error {
+                    AtomicRenameError::DestinationExists => {
+                        "the original name is occupied. Nothing was overwritten".to_string()
+                    }
+                    other => other.to_string(),
+                };
+                let error = format!(
+                    "Failed to undo '{}' to '{}' because {reason}. {} of {} renames were undone. The rest were left unchanged.",
+                    record.renamed,
+                    record.original,
+                    applied.len(),
+                    records.len(),
+                );
                 return UndoRenameOutcome {
                     applied,
-                    error: Some(format!("Failed to undo '{}': {}", record.renamed, e)),
+                    error: Some(error),
                 };
             }
         }
@@ -1036,6 +1049,278 @@ mod tests {
 
     fn touch(p: &PathBuf, contents: &str) {
         fs::write(p, contents).unwrap();
+    }
+
+    fn apply_undo_fixture(dir: &Path, names: &[(&str, &str)]) -> Vec<RenameRecord> {
+        let previews: Vec<_> = names
+            .iter()
+            .map(|&(from, to)| RenamePreviewItem {
+                original_path: dir.join(from).to_string_lossy().into_owned(),
+                original_name: from.into(),
+                new_name: to.into(),
+                new_path: dir.join(to).to_string_lossy().into_owned(),
+                status: "ok".into(),
+                message: None,
+            })
+            .collect();
+        apply_rename(&previews).unwrap()
+    }
+
+    fn assert_undo_refused(
+        outcome: &UndoRenameOutcome,
+        blocked: &RenameRecord,
+        undone: usize,
+        total: usize,
+    ) {
+        assert_eq!(outcome.applied.len(), undone);
+        let error = outcome.error.as_deref().expect("undo should be refused");
+        assert!(
+            error.starts_with(&format!(
+                "Failed to undo '{}' to '{}'",
+                blocked.renamed, blocked.original
+            )),
+            "{error}"
+        );
+        assert!(error.contains("the original name is occupied"), "{error}");
+        assert!(error.contains("Nothing was overwritten"), "{error}");
+        assert!(
+            error.contains(&format!("{undone} of {total} renames were undone")),
+            "{error}"
+        );
+        assert!(error.contains("The rest were left unchanged"), "{error}");
+    }
+
+    fn assert_undo_files(dir: &Path, expected: &[(&str, &str)]) {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), expected.len());
+        for &(name, contents) in expected {
+            assert_eq!(
+                fs::read_to_string(dir.join(name)).unwrap(),
+                contents,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_refuses_recreated_original() {
+        let dir = tmp_dir("undo_recreated");
+        touch(&dir.join("original.txt"), "original contents");
+        let records = apply_undo_fixture(&dir, &[("original.txt", "renamed.txt")]);
+        touch(&dir.join("original.txt"), "new contents");
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert_undo_refused(&outcome, &records[0], 0, 1);
+        assert_undo_files(
+            &dir,
+            &[
+                ("original.txt", "new contents"),
+                ("renamed.txt", "original contents"),
+            ],
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_refuses_overlapping_batches() {
+        let swap = [("a.txt", "b.txt"), ("b.txt", "a.txt")];
+        let cycle = [("a.txt", "b.txt"), ("b.txt", "c.txt"), ("c.txt", "a.txt")];
+        let shift = [("1.txt", "2.txt"), ("2.txt", "3.txt")];
+        for (label, names) in [
+            ("swap", &swap[..]),
+            ("cycle", &cycle[..]),
+            ("shift", &shift[..]),
+        ] {
+            let dir = tmp_dir(label);
+            for &(name, _) in names {
+                touch(&dir.join(name), name);
+            }
+            let records = apply_undo_fixture(&dir, names);
+
+            let outcome = undo_rename_outcome_with(&records, |_| {});
+
+            assert_undo_refused(&outcome, records.last().unwrap(), 0, names.len());
+            let expected: Vec<_> = names.iter().map(|&(from, to)| (to, from)).collect();
+            assert_undo_files(&dir, &expected);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn undo_refuses_prefix_overlap() {
+        let dir = tmp_dir("undo_prefix_overlap");
+        let paths = ["a.txt", "x_a.txt"].map(|name| {
+            let path = dir.join(name);
+            touch(&path, name);
+            path.to_string_lossy().into_owned()
+        });
+        let previews = preview_rename(&paths, &[RenameRule::Prefix { text: "x_".into() }]);
+        let records = apply_rename(&previews).unwrap();
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert_undo_refused(&outcome, &records[1], 0, 2);
+        assert_undo_files(&dir, &[("x_a.txt", "a.txt"), ("x_x_a.txt", "x_a.txt")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_restores_prefix_overlap_in_reverse_selection_order() {
+        let dir = tmp_dir("undo_prefix_overlap_reverse");
+        let paths = ["x_a.txt", "a.txt"].map(|name| {
+            let path = dir.join(name);
+            touch(&path, name);
+            path.to_string_lossy().into_owned()
+        });
+        let previews = preview_rename(&paths, &[RenameRule::Prefix { text: "x_".into() }]);
+        let records = apply_rename(&previews).unwrap();
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.applied.len(), 2);
+        assert_undo_files(&dir, &[("a.txt", "a.txt"), ("x_a.txt", "x_a.txt")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_restores_unique_batch_with_directory() {
+        let dir = tmp_dir("undo_unique");
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        touch(&folder.join("child.txt"), "child contents");
+        touch(&dir.join("a.txt"), "A");
+        touch(&dir.join("b.txt"), "B");
+        let records = apply_undo_fixture(
+            &dir,
+            &[
+                ("a.txt", "x_a.txt"),
+                ("b.txt", "x_b.txt"),
+                ("folder", "x_folder"),
+            ],
+        );
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.applied.len(), 3);
+        for (applied, expected) in outcome.applied.iter().zip(records.iter().rev()) {
+            assert_eq!(applied.original, expected.original);
+            assert_eq!(applied.renamed, expected.renamed);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "B");
+        assert_undo_files(&folder, &[("child.txt", "child contents")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_stops_after_restoring_only_the_unrelated_rename() {
+        let dir = tmp_dir("undo_mixed");
+        touch(&dir.join("a.txt"), "A");
+        touch(&dir.join("b.txt"), "B");
+        touch(&dir.join("plain.txt"), "plain contents");
+        let records = apply_undo_fixture(
+            &dir,
+            &[
+                ("a.txt", "b.txt"),
+                ("b.txt", "a.txt"),
+                ("plain.txt", "renamed.txt"),
+            ],
+        );
+        let mut attempted = Vec::new();
+
+        let outcome = undo_rename_outcome_with(&records, |record| {
+            attempted.push(record.renamed.clone());
+        });
+
+        assert_undo_refused(&outcome, &records[1], 1, 3);
+        assert_eq!(
+            attempted,
+            [records[2].renamed.clone(), records[1].renamed.clone()]
+        );
+        assert_eq!(outcome.applied[0].original, records[2].original);
+        assert_eq!(outcome.applied[0].renamed, records[2].renamed);
+        assert_undo_files(
+            &dir,
+            &[
+                ("a.txt", "B"),
+                ("b.txt", "A"),
+                ("plain.txt", "plain contents"),
+            ],
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_refuses_dangling_symlink_at_original_path() {
+        let dir = tmp_dir("undo_symlink");
+        touch(&dir.join("original"), "original contents");
+        let records = apply_undo_fixture(&dir, &[("original", "renamed")]);
+        let original = dir.join("original");
+        std::os::unix::fs::symlink("missing-target", &original).unwrap();
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert_undo_refused(&outcome, &records[0], 0, 1);
+        assert_eq!(
+            fs::read_link(&original).unwrap(),
+            Path::new("missing-target")
+        );
+        assert!(!original.exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("renamed")).unwrap(),
+            "original contents"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_refuses_directory_at_original_path() {
+        let dir = tmp_dir("undo_directory");
+        let original = dir.join("original");
+        fs::create_dir(&original).unwrap();
+        touch(&original.join("child.txt"), "child contents");
+        let records = apply_undo_fixture(&dir, &[("original", "renamed")]);
+        fs::create_dir(&original).unwrap();
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert_undo_refused(&outcome, &records[0], 0, 1);
+        assert_undo_files(&original, &[]);
+        assert_undo_files(&dir.join("renamed"), &[("child.txt", "child contents")]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_reports_io_reason_for_missing_renamed_path() {
+        let dir = tmp_dir("undo_io_failure");
+        let missing = dir.join("missing.txt");
+        let original = dir.join("original.txt");
+        let records = [RenameRecord {
+            original: original.to_string_lossy().into_owned(),
+            renamed: missing.to_string_lossy().into_owned(),
+        }];
+        let Err(AtomicRenameError::Io(reason)) = atomic_rename_no_replace(&missing, &original)
+        else {
+            panic!("expected a missing source to yield an I/O error");
+        };
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert!(outcome.applied.is_empty());
+        let error = outcome.error.unwrap();
+        assert!(error.starts_with("Failed to undo"), "{error}");
+        assert!(error.contains(&reason.to_string()), "{error}");
+        assert!(!error.contains("the original name is occupied"), "{error}");
+        assert!(!error.contains("Nothing was overwritten"), "{error}");
+        assert!(error.contains("0 of 1 renames were undone"), "{error}");
+        assert_undo_files(&dir, &[]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     struct PublicationFixture(PathBuf);

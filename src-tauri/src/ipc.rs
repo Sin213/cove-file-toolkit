@@ -6035,6 +6035,97 @@ mod index02_reconciliation_tests {
         );
     }
 
+    #[test]
+    fn index02_undo_conflicts_reconcile_only_restored_paths() {
+        let env = TestEnv::new("undo_conflicts");
+        let dir = env.root_dir.join("batch");
+        fs::create_dir(&dir).unwrap();
+        for (name, contents) in [
+            ("chain.txt", "first"),
+            ("x_chain.txt", "second"),
+            ("a.txt", "A"),
+            ("b.txt", "BB"),
+            ("plain.txt", "plain contents"),
+        ] {
+            fs::write(dir.join(name), contents).unwrap();
+        }
+        let idx = env.build_index_for_roots(&[("r1", &env.root_dir)], &[]);
+        let state = env.make_state_for_roots(&[("r1", &env.root_dir, true)], idx, vec![]);
+        let runtime = rt();
+        let apply = |names: &[&str], rules| {
+            runtime
+                .block_on(apply_rename_in_state(
+                    names
+                        .iter()
+                        .map(|name| dir.join(name).to_string_lossy().into_owned())
+                        .collect(),
+                    rules,
+                    &state,
+                    Some(&env.cache_dir),
+                ))
+                .unwrap()
+        };
+        let assert_indexed_file = |name: &str, contents: &str| {
+            let path = dir.join(name);
+            let hits = search_hits(&state, &format!("batch/{name}"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+            assert_eq!(hits.len(), 1, "{name}");
+            assert_eq!(Path::new(&hits[0].path), path);
+            assert_eq!(hits[0].size, fs::metadata(path).unwrap().len());
+        };
+
+        assert_eq!(
+            apply(
+                &["chain.txt", "x_chain.txt"],
+                vec![RenameRule::Prefix { text: "x_".into() }],
+            ),
+            2
+        );
+        let chain_hits = serde_json::to_value(search_hits(&state, "chain.txt")).unwrap();
+        let error = runtime
+            .block_on(undo_rename_in_state(&state, Some(&env.cache_dir)))
+            .unwrap_err();
+        assert!(error.contains("the original name is occupied"), "{error}");
+        assert!(error.contains("0 of 2 renames were undone"), "{error}");
+        assert_eq!(
+            serde_json::to_value(search_hits(&state, "chain.txt")).unwrap(),
+            chain_hits
+        );
+        assert_indexed_file("x_chain.txt", "first");
+        assert_indexed_file("x_x_chain.txt", "second");
+        assert!(!dir.join("chain.txt").exists());
+        assert!(search_paths(&state, "batch/chain.txt").is_empty());
+
+        let mixed_rules = [
+            ("a", "swap_tmp"),
+            ("b", "a"),
+            ("swap_tmp", "b"),
+            ("plain", "renamed"),
+        ]
+        .into_iter()
+        .map(|(from, to)| RenameRule::RegexReplace {
+            pattern: format!("^{from}$"),
+            replacement: to.into(),
+            stem_only: true,
+        })
+        .collect();
+        assert_eq!(apply(&["a.txt", "b.txt", "plain.txt"], mixed_rules), 3);
+        assert_indexed_file("renamed.txt", "plain contents");
+        assert!(search_paths(&state, "batch/plain.txt").is_empty());
+
+        let error = runtime
+            .block_on(undo_rename_in_state(&state, Some(&env.cache_dir)))
+            .unwrap_err();
+        assert!(error.contains("the original name is occupied"), "{error}");
+        assert!(error.contains("1 of 3 renames were undone"), "{error}");
+        assert_indexed_file("plain.txt", "plain contents");
+        assert!(!dir.join("renamed.txt").exists());
+        assert!(search_paths(&state, "batch/renamed.txt").is_empty());
+        assert_indexed_file("a.txt", "BB");
+        assert_indexed_file("b.txt", "A");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+    }
+
     #[cfg(unix)]
     #[test]
     fn index02_unreadable_destination_subtree_preserves_existing_rows() {

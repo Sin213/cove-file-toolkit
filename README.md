@@ -85,11 +85,20 @@ sha256sum -c Cove-File-Toolkit-<ver>-<artifact>.sha256
 
 ## Known limitations
 
-- Undo Rename can report success while silently overwriting files created at
-  the original names after a rename or losing files when undoing overlapping
-  batch renames (swaps, cycles, or shifted chains). In testing, undoing a
-  two-file swap left one file. Avoid Undo in these cases.
-  Undo is only safe when no new name in the batch matches any original name in that batch (for example adding the prefix x_ to both a.txt and x_a.txt is affected) and nothing has since been created at the original names.
+- Undo Rename never overwrites. If an original name is occupied, Undo stops
+  with an error and nothing is overwritten or lost. This can happen if a file
+  was created at the original name after the rename. An overlapping batch
+  (a swap, a cycle, or a shifted chain such as adding `x_` to both `a.txt`
+  and `x_a.txt`) can also make Undo stop, depending on the selection order.
+  Renames already undone stay undone, and the error reports how many. The
+  remaining renames stay as they are. After an Undo error, the Undo button is
+  hidden because the attempt consumes the undo history. Revert the remaining
+  renames manually or with another Rename.
+  Plain batches with non-overlapping names undo normally. This behaviour was
+  verified natively on Linux with disposable files. Windows uses the same
+  no-replace primitive as forward Rename (`MoveFileExW`) and remains untested
+  natively. Undo of case-only renames on case-insensitive filesystems may be
+  refused (not tested natively); nothing is lost, revert with Rename.
 - Windows cross-drive Move copies to the destination but retains the source
   and reports an error (automatic source deletion is disabled on Windows).
   Because a Move stops at the first error, a multi-item cross-drive Move
@@ -97,7 +106,7 @@ sha256sum -c Cove-File-Toolkit-<ver>-<artifact>.sha256
   verify the copy before deleting any source. Same-drive Move is unaffected.
   See [`remove_copied_sources`](src-tauri/src/fileops.rs).
 - Copy and cross-drive Move do not preserve modification times (copies get a new time; Linux behaviour is unchanged from 1.2.8). On Windows, 1.2.8 copies kept timestamps and alternate data streams; the new staged copy does not (from code review, not tested on Windows).
-- Rename, Copy and Move are refused on filesystems that do not support no-replace rename (there is no overwriting fallback).
+- Rename, Undo Rename, Copy and Move are refused on filesystems that do not support no-replace rename (there is no overwriting fallback).
 - No code signing — Windows SmartScreen / macOS Gatekeeper will warn
 - Auto-update: only AppImage installs can self-update; other builds just link to the release page.
 - Index cache stores absolute paths — not portable across machines
