@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(not(windows))]
 use std::io::{self, Read, Write};
+#[cfg(windows)]
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Refusal or failure of an atomic no-replace rename.
@@ -170,77 +173,243 @@ pub(crate) fn atomic_rename_no_replace(src: &Path, dst: &Path) -> Result<(), Ato
     }
 }
 
+#[cfg(windows)]
+fn to_wide(p: &Path) -> Result<Vec<u16>, AtomicRenameError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+    let mut v: Vec<u16> = p.as_os_str().encode_wide().collect();
+    if v.contains(&0) {
+        return Err(AtomicRenameError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a NUL character",
+        )));
+    }
+    let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+    let device: Vec<u16> = r"\\.\".encode_utf16().collect();
+    let needs_extension =
+        v.len() >= 248 && !v.starts_with(&verbatim) && !v.starts_with(&device);
+    v.push(0);
+    if !needs_extension {
+        return Ok(v);
+    }
+
+    // GetFullPathNameW's insufficient-buffer result includes the NUL;
+    // a successful fill returns the length without it. Retry if needed.
+    let mut capacity =
+        unsafe { GetFullPathNameW(v.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if capacity == 0 {
+        return Err(AtomicRenameError::Io(io::Error::last_os_error()));
+    }
+    let full = loop {
+        let mut buffer = vec![0u16; capacity as usize];
+        let length = unsafe {
+            GetFullPathNameW(
+                v.as_ptr(),
+                capacity,
+                buffer.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if length == 0 {
+            return Err(AtomicRenameError::Io(io::Error::last_os_error()));
+        }
+        if length >= capacity {
+            capacity = length;
+            continue;
+        }
+        buffer.truncate(length as usize);
+        break buffer;
+    };
+    let unc: Vec<u16> = r"\\".encode_utf16().collect();
+    let is_drive_absolute = full.len() >= 3
+        && ((b'A' as u16..=b'Z' as u16).contains(&full[0])
+            || (b'a' as u16..=b'z' as u16).contains(&full[0]))
+        && full[1] == b':' as u16
+        && full[2] == b'\\' as u16;
+    let mut extended: Vec<u16> = if full.starts_with(&unc) {
+        r"\\?\UNC\"
+            .encode_utf16()
+            .chain(full[2..].iter().copied())
+            .collect()
+    } else if is_drive_absolute {
+        verbatim.into_iter().chain(full).collect()
+    } else {
+        full
+    };
+    extended.push(0);
+    Ok(extended)
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct NativeCopy {
+    result: io::Result<()>,
+    created: Option<EntryIdentity>,
+    source_mismatch: bool,
+    dest_mismatch: bool,
+    identity_error: Option<io::Error>,
+}
+
+#[cfg(windows)]
+fn copy_file_native_windows(src: &Path, dst: &Path, expected_src: &EntryIdentity) -> NativeCopy {
+    use std::ffi::c_void;
+    use std::os::windows::io::BorrowedHandle;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, CALLBACK_STREAM_SWITCH, COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
+        COPY_FILE_FAIL_IF_EXISTS, FILE_ATTRIBUTE_REPARSE_POINT, PROGRESS_CANCEL, PROGRESS_CONTINUE,
+    };
+
+    struct State<'a> {
+        dst: &'a Path,
+        expected_src: &'a EntryIdentity,
+        native: NativeCopy,
+        source_verified: bool,
+    }
+
+    fn handle_identity(handle: HANDLE, role: &str) -> io::Result<EntryIdentity> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                format!("invalid native {role} handle")));
+        }
+        // SAFETY: CopyFileExW keeps this borrowed handle valid for the callback.
+        // Duplicate it so File owns only the duplicate, never the native handle.
+        let borrowed = unsafe { BorrowedHandle::borrow_raw(handle) };
+        let owned = borrowed.try_clone_to_owned().map_err(|error|
+            io::Error::new(error.kind(), format!("duplicate native {role} handle: {error}")))?;
+        let file = fs::File::from(owned);
+        EntryIdentity::from_file(&file).map_err(|error|
+            io::Error::new(error.kind(), format!("inspect native {role} handle: {error}")))
+    }
+
+    unsafe extern "system" fn progress(
+        _total: i64, _transferred: i64, _stream_size: i64, _stream_transferred: i64,
+        _stream_number: u32, reason: u32, source: HANDLE, destination: HANDLE,
+        data: *const c_void,
+    ) -> u32 {
+        let outcome = catch_unwind(AssertUnwindSafe(|| -> io::Result<u32> {
+            if data.is_null() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing native copy state"));
+            }
+            // SAFETY: lpData points to the live caller-owned State. CopyFileExW
+            // invokes callbacks synchronously on this thread, without overlap.
+            let state = unsafe { &mut *(data as *mut State<'_>) };
+            if state.native.source_mismatch || state.native.dest_mismatch
+                || state.native.identity_error.is_some()
+            {
+                return Ok(PROGRESS_CANCEL);
+            }
+            let first = state.native.created.is_none();
+            if !first && reason != CALLBACK_STREAM_SWITCH {
+                return Ok(PROGRESS_CONTINUE);
+            }
+            if first {
+                let created = handle_identity(destination, "destination")?;
+                if !created.is_file() || created.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::other("native destination is not a regular file"));
+                }
+                state.native.created = Some(created);
+                let path_identity = EntryIdentity::from_path(state.dst).map_err(|error|
+                    io::Error::new(error.kind(), format!("inspect native destination path: {error}")))?;
+                if !state.native.created.as_ref().is_some_and(|id| id.same_entry(&path_identity)) {
+                    state.native.dest_mismatch = true;
+                    return Ok(PROGRESS_CANCEL);
+                }
+            }
+            // Stream metadata is unfinished and may describe a named stream:
+            // compare entry identity only, on the first callback and each switch.
+            let actual_source = handle_identity(source, "source")?;
+            if !state.expected_src.same_entry(&actual_source) {
+                state.native.source_mismatch = true;
+                return Ok(PROGRESS_CANCEL);
+            }
+            state.source_verified = true;
+            Ok(PROGRESS_CONTINUE)
+        }));
+        match outcome {
+            Ok(Ok(action)) => action,
+            failure => {
+                if !data.is_null() {
+                    // SAFETY: same live, exclusive callback state as above; the
+                    // closure has returned, so its mutable borrow has ended.
+                    let state = unsafe { &mut *(data as *mut State<'_>) };
+                    state.native.identity_error = Some(match failure {
+                        Ok(Err(error)) => error,
+                        _ => io::Error::other("native copy progress callback panicked"),
+                    });
+                }
+                PROGRESS_CANCEL
+            }
+        }
+    }
+
+    let mut state = State {
+        dst, expected_src, source_verified: false,
+        native: NativeCopy {
+            result: Ok(()), created: None, source_mismatch: false,
+            dest_mismatch: false, identity_error: None,
+        },
+    };
+    // Ownership comes from the native destination handle. Source comparisons use
+    // the handle CopyFileExW actually reads, including through junctions; source
+    // share mode is defense in depth for the final file, not its ancestors.
+    // The callback cancels dangling-destination redirection. Later substitutions
+    // fail path/cleanup identity checks; unverified ownership retains staging.
+    let result = (|| -> io::Result<()> {
+        let as_io = |error| match error {
+            AtomicRenameError::Io(error) => error,
+            other => io::Error::other(other.to_string()),
+        };
+        let src_w = to_wide(src).map_err(as_io)?;
+        let dst_w = to_wide(dst).map_err(as_io)?;
+        // SAFETY: terminated path buffers and stack State stay live throughout
+        // this synchronous call. Its progress routine runs on this same thread;
+        // lpData uniquely borrows State until CopyFileExW returns. The routine
+        // duplicates native handles, catches unwinding and continues or cancels.
+        let copied = unsafe {
+            CopyFileExW(
+                src_w.as_ptr(), dst_w.as_ptr(), Some(progress),
+                &mut state as *mut State<'_> as *const c_void, std::ptr::null_mut(),
+                COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_ALLOW_DECRYPTED_DESTINATION,
+            )
+        };
+        if copied == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if state.native.created.is_none() || !state.source_verified {
+            return Err(io::Error::other("could not verify staged copy identity"));
+        }
+        if state.native.source_mismatch || state.native.dest_mismatch
+            || state.native.identity_error.is_some()
+        {
+            return Err(io::Error::other("native copy identity verification failed"));
+        }
+        Ok(())
+    })();
+    state.native.result = result;
+    state.native
+}
+
+#[cfg(windows)]
+fn verify_native_destination(dst: &Path, created: &EntryIdentity) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let now = EntryIdentity::from_path(dst)?;
+    if !now.is_file() || now.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !created.same_entry(&now)
+    {
+        return Err(io::Error::other("staged copy identity changed"));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn atomic_rename_no_replace(src: &Path, dst: &Path) -> Result<(), AtomicRenameError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{
         GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_NOT_SAME_DEVICE,
     };
-    use windows_sys::Win32::Storage::FileSystem::{GetFullPathNameW, MoveFileExW};
-
-    fn to_wide(p: &Path) -> Result<Vec<u16>, AtomicRenameError> {
-        let mut v: Vec<u16> = p.as_os_str().encode_wide().collect();
-        if v.contains(&0) {
-            return Err(AtomicRenameError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path contains a NUL character",
-            )));
-        }
-        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
-        let device: Vec<u16> = r"\\.\".encode_utf16().collect();
-        let needs_extension =
-            v.len() >= 248 && !v.starts_with(&verbatim) && !v.starts_with(&device);
-        v.push(0);
-        if !needs_extension {
-            return Ok(v);
-        }
-
-        // GetFullPathNameW's insufficient-buffer result includes the NUL;
-        // a successful fill returns the length without it. Retry if needed.
-        let mut capacity =
-            unsafe { GetFullPathNameW(v.as_ptr(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
-        if capacity == 0 {
-            return Err(AtomicRenameError::Io(io::Error::last_os_error()));
-        }
-        let full = loop {
-            let mut buffer = vec![0u16; capacity as usize];
-            let length = unsafe {
-                GetFullPathNameW(
-                    v.as_ptr(),
-                    capacity,
-                    buffer.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if length == 0 {
-                return Err(AtomicRenameError::Io(io::Error::last_os_error()));
-            }
-            if length >= capacity {
-                capacity = length;
-                continue;
-            }
-            buffer.truncate(length as usize);
-            break buffer;
-        };
-        let unc: Vec<u16> = r"\\".encode_utf16().collect();
-        let is_drive_absolute = full.len() >= 3
-            && ((b'A' as u16..=b'Z' as u16).contains(&full[0])
-                || (b'a' as u16..=b'z' as u16).contains(&full[0]))
-            && full[1] == b':' as u16
-            && full[2] == b'\\' as u16;
-        let mut extended: Vec<u16> = if full.starts_with(&unc) {
-            r"\\?\UNC\"
-                .encode_utf16()
-                .chain(full[2..].iter().copied())
-                .collect()
-        } else if is_drive_absolute {
-            verbatim.into_iter().chain(full).collect()
-        } else {
-            full
-        };
-        extended.push(0);
-        Ok(extended)
-    }
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
     // Validate both inputs before even the long-path Win32 size query.
     if src
@@ -731,6 +900,7 @@ struct CopiedSource {
     content_hash: Option<[u8; 32]>,
 }
 
+#[cfg(not(windows))]
 fn copy_and_hash(input: &mut fs::File, output: &mut fs::File) -> io::Result<[u8; 32]> {
     use sha2::{Digest, Sha256};
 
@@ -885,6 +1055,9 @@ impl CopyStage {
                 src.display()
             ));
         }
+        #[cfg(windows)]
+        let mut source_handle = None;
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut content_hash = None;
         if before.is_symlink() {
             let target = fs::read_link(src).map_err(|e| e.to_string())?;
@@ -923,6 +1096,12 @@ impl CopyStage {
                 )?;
             }
         } else if before.is_file() {
+            #[cfg(windows)]
+            match fs::symlink_metadata(dst) {
+                Ok(_) => return Err(format!("Staging target already exists: '{}'", dst.display())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
             before_open_file(src);
             let mut options = fs::OpenOptions::new();
             options.read(true);
@@ -934,30 +1113,70 @@ impl CopyStage {
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                };
                 options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
             }
+            #[cfg_attr(windows, allow(unused_mut))]
             let mut input = options.open(src).map_err(|e| e.to_string())?;
             let opened = EntryIdentity::from_file(&input).map_err(|e| e.to_string())?;
             if !before.unchanged_entry(&opened) {
                 return Err(format!("Source changed before copying '{}'", src.display()));
             }
+            #[cfg(windows)]
+            {
+                let native = copy_file_native_windows(src, dst, &opened);
+                if let Some(created) = &native.created {
+                    self.record_identity(dst, created.clone());
+                }
+                if let Err(error) = native.result {
+                    if native.source_mismatch {
+                        return Err(format!("Source changed before copying '{}': {error}", src.display()));
+                    }
+                    if native.dest_mismatch || native.identity_error.is_some() {
+                        let detail = native.identity_error.as_ref().unwrap_or(&error);
+                        return Err(format!("Cannot verify native copy identity: {detail}"));
+                    }
+                    return Err(error.to_string());
+                }
+                let created = native.created.as_ref().ok_or_else(||
+                    "could not verify staged copy identity".to_string())?;
+                verify_native_destination(dst, created)
+                    .map_err(|error| format!("Cannot verify staged copy: {error}"))?;
+                during_copy_file(src);
+            }
+            #[cfg(not(windows))]
             let mut output = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(dst)
                 .map_err(|e| e.to_string())?;
+            #[cfg(not(windows))]
             let out_id = EntryIdentity::from_file(&output).map_err(|e| e.to_string())?;
+            #[cfg(not(windows))]
             self.record_identity(dst, out_id);
+            #[cfg(not(windows))]
+            {
             content_hash = Some(copy_and_hash(&mut input, &mut output).map_err(|e| e.to_string())?);
+            }
+            #[cfg(not(windows))]
             during_copy_file(src);
             // Match the previous fs::copy file-permissions behavior. Directory
             // permissions retain the previous create_dir defaults.
+            #[cfg(not(windows))]
             let perms = input.metadata().map_err(|e| e.to_string())?.permissions();
+            #[cfg(not(windows))]
             output.set_permissions(perms).map_err(|e| e.to_string())?;
             let opened_after = EntryIdentity::from_file(&input).map_err(|e| e.to_string())?;
             if !opened.unchanged_entry(&opened_after) {
                 return Err(format!("Source changed while copying '{}'", src.display()));
+            }
+            #[cfg(windows)]
+            {
+                // Keep the delete-denying handle alive through the final path check.
+                source_handle = Some(input);
             }
         } else {
             return Err(format!(
@@ -969,6 +1188,8 @@ impl CopyStage {
         if !before.unchanged_entry(&after) {
             return Err(format!("Source changed while copying '{}'", src.display()));
         }
+        #[cfg(windows)]
+        drop(source_handle);
         self.copied_sources.insert(
             src.to_path_buf(),
             CopiedSource {
@@ -2607,6 +2828,654 @@ mod windows_transfer_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    // RELEASE-06 fixtures exercise the public copy route and private staging boundary.
+    fn tk03b_stream(path: &Path, name: &str) -> PathBuf {
+        let mut stream = path.as_os_str().to_os_string();
+        stream.push(format!(":{name}"));
+        PathBuf::from(stream)
+    }
+
+    fn tk03b_large_stream() -> Vec<u8> {
+        (0..(224 * 1024 + 37)).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn tk03b_assert_stream(path: &Path, name: &str, expected: &[u8]) {
+        let bytes = fs::read(tk03b_stream(path, name));
+        assert!(bytes.is_ok(), "missing named stream {name} on {}: {:?}",
+            path.display(), bytes.as_ref().err());
+        assert_eq!(bytes.unwrap(), expected, "named stream {name}: {}", path.display());
+    }
+
+    fn tk03b_set_attributes(path: &Path, attributes: u32) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: wide is a live, NUL-terminated fixture path for this call.
+        if unsafe { SetFileAttributesW(wide.as_ptr(), attributes) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn tk03b_attributes(path: &Path) -> u32 {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+        };
+        fs::metadata(path).unwrap().file_attributes()
+            & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN
+                | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM)
+    }
+
+    fn tk03b_set_old_mtime(path: &Path) {
+        let old = std::time::UNIX_EPOCH
+            + std::time::Duration::new(946_684_800, 123_456_700);
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), old,
+            "fixture must retain exact 100ns timestamp");
+    }
+
+    fn tk03b_decorate(path: &Path) {
+        fs::write(path, b"DEFAULT STREAM").unwrap();
+        fs::write(tk03b_stream(path, "empty"), b"").unwrap();
+        fs::write(tk03b_stream(path, "large"), tk03b_large_stream()).unwrap();
+        tk03b_assert_stream(path, "empty", b"");
+        tk03b_assert_stream(path, "large", &tk03b_large_stream());
+        tk03b_set_old_mtime(path);
+    }
+
+    fn tk03b_assert_no_entries(path: &Path) {
+        let entries: Vec<_> = fs::read_dir(path).unwrap()
+            .map(|e| e.unwrap().file_name()).collect();
+        assert!(entries.is_empty(), "unexpected published/staging entries: {entries:?}");
+    }
+
+    #[test]
+    fn tk03b_windows_t1_named_streams() {
+        let f = Fixture::new();
+        let src = f.0.join("streams.txt");
+        let dst = f.0.join("dst");
+        fs::create_dir(&dst).unwrap();
+        tk03b_decorate(&src);
+        let copied = copy_into(&src, &dst).unwrap();
+        assert_eq!(fs::read(&copied).unwrap(), fs::read(&src).unwrap());
+        tk03b_assert_stream(&copied, "empty", b"");
+        tk03b_assert_stream(&copied, "large", &tk03b_large_stream());
+    }
+
+    #[test]
+    fn tk03b_windows_t2_exact_last_write_time() {
+        let f = Fixture::new();
+        let src = f.0.join("time.txt");
+        let dst = f.0.join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, b"OLD").unwrap();
+        tk03b_set_old_mtime(&src);
+        let expected = fs::metadata(&src).unwrap().modified().unwrap();
+        let copied = copy_into(&src, &dst).unwrap();
+        assert_eq!(fs::metadata(copied).unwrap().modified().unwrap(), expected,
+            "copy must preserve exact last-write time");
+    }
+
+    #[test]
+    fn tk03b_windows_t3_attributes_and_readonly_cleanup() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE as A, FILE_ATTRIBUTE_HIDDEN as H,
+            FILE_ATTRIBUTE_READONLY as R, FILE_ATTRIBUTE_SYSTEM as S,
+            FILE_ATTRIBUTE_NORMAL,
+        };
+        let f = Fixture::new();
+        let dst = f.0.join("dst");
+        fs::create_dir(&dst).unwrap();
+        for (index, attributes) in [H, R, A, H | R | A, S | A].into_iter().enumerate() {
+            let src = f.0.join(format!("attrs-{index}.txt"));
+            fs::write(&src, b"ATTRIBUTES").unwrap();
+            if let Err(error) = tk03b_set_attributes(&src, attributes) {
+                if attributes & S != 0 {
+                    eprintln!("SKIP SYSTEM attribute variant: host refused SetFileAttributesW: {error}");
+                    continue;
+                }
+                panic!("attribute fixture failed: {error}");
+            }
+            assert_eq!(tk03b_attributes(&src), attributes, "attribute fixture");
+            let copied = copy_into(&src, &dst).unwrap();
+            // CopyFileExW always sets ARCHIVE on a new destination.
+            let expected = (tk03b_attributes(&src) & (R | H | S)) | A;
+            assert_eq!(tk03b_attributes(&copied), expected, "copied attribute mask");
+            assert_eq!(fs::read(&copied).unwrap(), b"ATTRIBUTES");
+            if attributes & R != 0 {
+                let error = copy_into_with(&src, &dst, |_, _| {
+                    Err(AtomicRenameError::Unsupported)
+                }).unwrap_err();
+                assert!(error.contains("unavailable"), "{error}");
+                assert_eq!(fs::read(&copied).unwrap(), b"ATTRIBUTES");
+                assert_eq!(tk03b_attributes(&copied), expected);
+                assert!(!fs::read_dir(&dst).unwrap().any(|e|
+                    e.unwrap().file_name().to_string_lossy().starts_with(".__cove_copy_")));
+            }
+            tk03b_set_attributes(&src, FILE_ATTRIBUTE_NORMAL).unwrap();
+            tk03b_set_attributes(&copied, FILE_ATTRIBUTE_NORMAL).unwrap();
+        }
+    }
+
+    fn tk03b_tree(root: &Path) -> Vec<(PathBuf, bool)> {
+        fn visit(root: &Path, dir: &Path, entries: &mut Vec<(PathBuf, bool)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let is_dir = path.is_dir();
+                entries.push((path.strip_prefix(root).unwrap().to_path_buf(), is_dir));
+                if is_dir { visit(root, &path, entries); }
+            }
+        }
+        let mut entries = Vec::new();
+        visit(root, root, &mut entries);
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn tk03b_windows_t4_recursive_file_integrity() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+        };
+        let f = Fixture::new();
+        let src = f.0.join("tree");
+        let dst = f.0.join("dst");
+        fs::create_dir_all(src.join("nested/deeper")).unwrap();
+        fs::create_dir(src.join("empty")).unwrap();
+        fs::create_dir(&dst).unwrap();
+        let names = ["plain.txt", "nested/hidden.txt", "nested/deeper/readonly.txt"];
+        for (index, name) in names.iter().enumerate() {
+            let path = src.join(name);
+            let bytes = format!("distinct default stream {index}");
+            let tag = format!("distinct named stream {index}");
+            let large: Vec<u8> = (0..(224 * 1024 + 37))
+                .map(|i| ((i + index) % 251) as u8).collect();
+            fs::write(&path, bytes.as_bytes()).unwrap();
+            fs::write(tk03b_stream(&path, "tag"), tag.as_bytes()).unwrap();
+            fs::write(tk03b_stream(&path, "large"), &large).unwrap();
+            let old = std::time::UNIX_EPOCH
+                + std::time::Duration::new(946_684_800 + index as u64, 123_456_700);
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
+            drop(file);
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes(), "default fixture");
+            tk03b_assert_stream(&path, "tag", tag.as_bytes());
+            tk03b_assert_stream(&path, "large", &large);
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old, "mtime fixture");
+        }
+        tk03b_set_attributes(&src.join(names[1]), FILE_ATTRIBUTE_HIDDEN).unwrap();
+        tk03b_set_attributes(&src.join(names[2]), FILE_ATTRIBUTE_READONLY).unwrap();
+        assert_eq!(tk03b_attributes(&src.join(names[0])), FILE_ATTRIBUTE_ARCHIVE);
+        assert_eq!(tk03b_attributes(&src.join(names[1])), FILE_ATTRIBUTE_HIDDEN);
+        assert_eq!(tk03b_attributes(&src.join(names[2])), FILE_ATTRIBUTE_READONLY);
+        let copied = copy_into(&src, &dst).unwrap();
+        assert_eq!(tk03b_tree(&copied), tk03b_tree(&src), "directory structure");
+        for name in names {
+            let source = src.join(name);
+            let target = copied.join(name);
+            assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+            tk03b_assert_stream(&target, "tag", &fs::read(tk03b_stream(&source, "tag")).unwrap());
+            tk03b_assert_stream(&target, "large", &fs::read(tk03b_stream(&source, "large")).unwrap());
+            assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(),
+                fs::metadata(&source).unwrap().modified().unwrap(), "mtime: {name}");
+            // CopyFileExW always sets ARCHIVE on a new destination.
+            let expected = (tk03b_attributes(&source)
+                & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+                | FILE_ATTRIBUTE_ARCHIVE;
+            assert_eq!(tk03b_attributes(&target), expected, "attributes: {name}");
+        }
+    }
+
+    #[test]
+    fn tk03b_windows_t5_existing_and_late_collisions() {
+        for late in [false, true] {
+            let f = Fixture::new();
+            let src = f.0.join("item.txt");
+            let dst = f.0.join("dst");
+            fs::create_dir(&dst).unwrap();
+            fs::write(&src, b"SOURCE").unwrap();
+            let occupant = dst.join("item.txt");
+            let create_occupant = || {
+                fs::write(&occupant, b"OCCUPANT").unwrap();
+                fs::write(tk03b_stream(&occupant, "keep"), b"OCCUPANT ADS").unwrap();
+            };
+            if !late { create_occupant(); }
+            let mut first = true;
+            let copied = copy_into_with(&src, &dst, |payload, target| {
+                if first && late { create_occupant(); }
+                first = false;
+                atomic_rename_no_replace(payload, target)
+            }).unwrap();
+            assert_eq!(copied, dst.join("item (copy).txt"));
+            assert_eq!(fs::read(&copied).unwrap(), b"SOURCE");
+            assert_eq!(fs::read(&occupant).unwrap(), b"OCCUPANT");
+            tk03b_assert_stream(&occupant, "keep", b"OCCUPANT ADS");
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn tk03b_windows_t6a_exclusively_locked_source() {
+        let f = Fixture::new();
+        let src = f.0.join("locked.txt");
+        let dst = f.0.join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, b"LOCKED").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&src).unwrap();
+        assert!(copy_into(&src, &dst).is_err());
+        tk03b_assert_no_entries(&dst);
+        drop(lock);
+        assert_eq!(fs::read(&src).unwrap(), b"LOCKED");
+    }
+
+    #[test]
+    fn tk03b_windows_t6b_mutated_source_cleans_staging() {
+        let f = Fixture::new();
+        let src = f.0.join("changing.txt");
+        let dst = f.0.join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, b"ORIGINAL").unwrap();
+        let mut invoked = false;
+        let error = copy_into_with_manifest(&src, &dst, atomic_rename_no_replace,
+            |_| {}, |path| {
+                invoked = true;
+                assert_eq!(fs::read(tk03b_staged_payload(&dst)).unwrap(), b"ORIGINAL",
+                    "during_copy_file must observe already-copied original bytes");
+                fs::write(path, b"CHANGED AND LONGER").unwrap();
+            }).unwrap_err();
+        assert!(invoked, "during_copy_file must run after bytes are copied");
+        assert!(error.contains("Source changed while copying"), "{error}");
+        tk03b_assert_no_entries(&dst);
+        assert_eq!(fs::read(&src).unwrap(), b"CHANGED AND LONGER");
+    }
+
+    #[test]
+    fn tk03b_windows_t6c_missing_source() {
+        let f = Fixture::new();
+        let dst = f.0.join("dst");
+        fs::create_dir(&dst).unwrap();
+        assert!(copy_into(&f.0.join("missing.txt"), &dst).is_err());
+        tk03b_assert_no_entries(&dst);
+    }
+
+    #[test]
+    fn tk03b_windows_t6d_existing_staging_target_is_never_owned() {
+        let f = Fixture::new();
+        let src = f.0.join("source.txt");
+        fs::write(&src, b"SOURCE").unwrap();
+        let mut stage = CopyStage::create(&f.0).unwrap();
+        let existing = stage.root.join("payload");
+        fs::write(&existing, b"PREEXISTING").unwrap();
+        fs::write(tk03b_stream(&existing, "keep"), b"EXISTING ADS").unwrap();
+        let identity = EntryIdentity::from_path(&existing).unwrap();
+        let result = stage.copy_entry(&src, &existing, &mut |_| {}, &mut |_| {});
+        assert!(result.is_err(), "copy must refuse an existing staging target");
+        let owned = stage.owned.contains_key(&existing);
+        let cleanup = stage.cleanup();
+        assert_eq!(fs::read(&existing).unwrap(), b"PREEXISTING",
+            "cleanup must preserve the unowned existing file");
+        tk03b_assert_stream(&existing, "keep", b"EXISTING ADS");
+        assert!(identity.same_entry(&EntryIdentity::from_path(&existing).unwrap()));
+        assert!(!owned, "pre-existing target must never enter staging ownership");
+        assert!(cleanup.unwrap_err().contains("retained"));
+        fs::remove_file(&existing).unwrap();
+        fs::remove_dir(&stage.root).unwrap();
+    }
+
+    fn tk03b_staged_payload(destination: &Path) -> PathBuf {
+        let stages: Vec<_> = fs::read_dir(destination).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(".__cove_copy_"))
+            .collect();
+        assert_eq!(stages.len(), 1, "fixture must have exactly one private stage");
+        stages[0].join("payload")
+    }
+
+    fn tk03b_existing_target_variant(kind: &str) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_NORMAL,
+        };
+        let f = Fixture::new();
+        let src = f.0.join("source.txt");
+        fs::write(&src, b"SOURCE").unwrap();
+        let mut stage = CopyStage::create(&f.0).unwrap();
+        let target = stage.root.join("payload");
+        let external = f.0.join("external-target.txt");
+        match kind {
+            "file" | "hidden-readonly" => {
+                fs::write(&target, b"OCCUPANT").unwrap();
+                fs::write(tk03b_stream(&target, "keep"), b"OCCUPANT ADS").unwrap();
+                if kind == "hidden-readonly" {
+                    tk03b_set_attributes(&target, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY).unwrap();
+                }
+            }
+            "empty-directory" => fs::create_dir(&target).unwrap(),
+            "nonempty-directory" => {
+                fs::create_dir(&target).unwrap();
+                fs::write(target.join("child.txt"), b"CHILD").unwrap();
+                fs::write(tk03b_stream(&target.join("child.txt"), "keep"), b"CHILD ADS").unwrap();
+            }
+            "dangling-symlink" => {
+                if let Err(error) = std::os::windows::fs::symlink_file(&external, &target) {
+                    if error.raw_os_error() == Some(1314) {
+                        eprintln!("SKIP dangling-symlink variant: symlink privilege unavailable: {error}");
+                        stage.cleanup().unwrap();
+                        return;
+                    }
+                    panic!("dangling-symlink fixture failed: {error}");
+                }
+                assert!(!external.exists(), "external fixture target must start absent");
+                assert_eq!(fs::read_link(&target).unwrap(), external);
+            }
+            _ => panic!("unknown fixture variant"),
+        }
+        let before = EntryIdentity::from_path(&target).unwrap();
+        let attributes = fs::symlink_metadata(&target).unwrap().permissions();
+        let result = stage.copy_entry(&src, &target, &mut |_| {}, &mut |_| {});
+        let was_owned = stage.owned.contains_key(&target);
+        let cleanup = stage.cleanup();
+        assert!(!external.exists(), "copy followed pre-existing dangling symlink and created external target");
+        assert!(result.is_err(), "pre-existing {kind} must be refused: {result:?}");
+        assert!(fs::symlink_metadata(&target).is_ok(), "cleanup removed pre-existing {kind}");
+        assert!(!was_owned, "pre-existing {kind} was recorded as owned");
+        let after = EntryIdentity::from_path(&target).unwrap();
+        assert!(before.unchanged_entry(&after), "pre-existing {kind} identity/metadata changed");
+        assert_eq!(fs::symlink_metadata(&target).unwrap().permissions(), attributes);
+        assert!(cleanup.unwrap_err().contains("retained"));
+        match kind {
+            "file" | "hidden-readonly" => {
+                assert_eq!(fs::read(&target).unwrap(), b"OCCUPANT");
+                tk03b_assert_stream(&target, "keep", b"OCCUPANT ADS");
+                tk03b_set_attributes(&target, FILE_ATTRIBUTE_NORMAL).unwrap();
+                fs::remove_file(&target).unwrap();
+            }
+            "nonempty-directory" => {
+                assert_eq!(fs::read(target.join("child.txt")).unwrap(), b"CHILD");
+                tk03b_assert_stream(&target.join("child.txt"), "keep", b"CHILD ADS");
+                fs::remove_file(target.join("child.txt")).unwrap();
+                fs::remove_dir(&target).unwrap();
+            }
+            "empty-directory" => fs::remove_dir(&target).unwrap(),
+            "dangling-symlink" => {
+                assert_eq!(fs::read_link(&target).unwrap(), external);
+                fs::remove_file(&target).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        fs::remove_dir(&stage.root).unwrap();
+    }
+
+    #[test]
+    fn tk03b_windows_d5a_existing_file() { tk03b_existing_target_variant("file"); }
+
+    #[test]
+    fn tk03b_windows_d5a_existing_hidden_readonly() { tk03b_existing_target_variant("hidden-readonly"); }
+
+    #[test]
+    fn tk03b_windows_d5a_existing_empty_directory() { tk03b_existing_target_variant("empty-directory"); }
+
+    #[test]
+    fn tk03b_windows_d5a_existing_nonempty_directory() { tk03b_existing_target_variant("nonempty-directory"); }
+
+    #[test]
+    fn tk03b_windows_d5a_existing_dangling_symlink() { tk03b_existing_target_variant("dangling-symlink"); }
+
+    #[test]
+    fn tk03b_windows_d5b_native_existing_file() {
+        let f = Fixture::new();
+        let src = f.0.join("source.txt");
+        let target = f.0.join("occupant.txt");
+        fs::write(&src, b"SOURCE").unwrap();
+        fs::write(&target, b"OCCUPANT").unwrap();
+        fs::write(tk03b_stream(&target, "keep"), b"OCCUPANT ADS").unwrap();
+        let before = EntryIdentity::from_path(&target).unwrap();
+        let expected = EntryIdentity::from_path(&src).unwrap();
+        let native = copy_file_native_windows(&src, &target, &expected);
+        assert!(native.created.is_none(), "native collision must not acquire ownership");
+        let error = native.result.unwrap_err();
+        assert!(matches!(error.raw_os_error(), Some(80) | Some(183)), "native collision: {error}");
+        assert_eq!(fs::read(&target).unwrap(), b"OCCUPANT");
+        tk03b_assert_stream(&target, "keep", b"OCCUPANT ADS");
+        assert!(before.unchanged_entry(&EntryIdentity::from_path(&target).unwrap()));
+    }
+
+    #[test]
+    fn tk03b_windows_d5c_late_staging_occupant() {
+        let f = Fixture::new();
+        let src = f.0.join("source.txt");
+        fs::write(&src, b"SOURCE").unwrap();
+        let mut stage = CopyStage::create(&f.0).unwrap();
+        let target = stage.root.join("payload");
+        let mut invoked = false;
+        let mut occupant_id = None;
+        let result = stage.copy_entry(&src, &target, &mut |_| {
+            invoked = true;
+            assert!(!target.exists(), "race hook must run after the absent-target check");
+            fs::write(&target, b"LATE OCCUPANT").unwrap();
+            fs::write(tk03b_stream(&target, "keep"), b"LATE ADS").unwrap();
+            occupant_id = Some(EntryIdentity::from_path(&target).unwrap());
+        }, &mut |_| {});
+        let was_owned = stage.owned.contains_key(&target);
+        let cleanup = stage.cleanup();
+        assert!(invoked);
+        assert!(result.is_err(), "native copy must refuse a late staging occupant");
+        assert_eq!(fs::read(&target).unwrap(), b"LATE OCCUPANT");
+        tk03b_assert_stream(&target, "keep", b"LATE ADS");
+        assert!(!was_owned, "late occupant must not be owned");
+        assert!(occupant_id.unwrap().unchanged_entry(&EntryIdentity::from_path(&target).unwrap()));
+        assert!(cleanup.unwrap_err().contains("retained"));
+        fs::remove_file(&target).unwrap();
+        fs::remove_dir(&stage.root).unwrap();
+    }
+
+    #[test]
+    fn tk03b_windows_d5d_source_handle_blocks_rename_and_delete() {
+        let f = Fixture::new();
+        let src = f.0.join("source.txt");
+        let renamed = f.0.join("renamed.txt");
+        let dst = f.0.join("dst");
+        fs::create_dir(&dst).unwrap();
+        fs::write(&src, b"BOUND SOURCE").unwrap();
+        let mut invoked = false;
+        let result = copy_into_with_manifest(&src, &dst, atomic_rename_no_replace,
+            |_| {}, |path| {
+                invoked = true;
+                let rename_result = fs::rename(path, &renamed);
+                if rename_result.is_ok() { fs::rename(&renamed, path).unwrap(); }
+                let delete_result = fs::remove_file(path);
+                assert!(rename_result.is_err() && delete_result.is_err(),
+                    "validated source must reject rename/delete while held: rename={rename_result:?}, delete={delete_result:?}");
+                assert_eq!(fs::read(path).unwrap(), b"BOUND SOURCE");
+            });
+        let (copied, _) = result.unwrap();
+        assert!(invoked);
+        assert_eq!(fs::read(&copied).unwrap(), b"BOUND SOURCE");
+        assert_eq!(fs::read(&src).unwrap(), b"BOUND SOURCE");
+        assert!(!renamed.exists());
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+    }
+
+    fn tk03b_junction_source(use_b: bool) -> (Fixture, PathBuf, EntryIdentity) {
+        let f = Fixture::new();
+        let a = f.0.join("A");
+        let b = f.0.join("B");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("file.txt"), b"A BYTES").unwrap();
+        fs::write(b.join("file.txt"), b"B BYTES").unwrap();
+        let expected = EntryIdentity::from_path(&a.join("file.txt")).unwrap();
+        let junction = f.0.join("junction");
+        let target = if use_b { &b } else { &a };
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"]).arg(&junction).arg(target).output().unwrap();
+        assert!(output.status.success(), "junction fixture failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let source = junction.join("file.txt");
+        assert_eq!(fs::read(&source).unwrap(), if use_b { b"B BYTES" } else { b"A BYTES" });
+        (f, source, expected)
+    }
+
+    #[test]
+    fn tk03b_windows_g1_junction_source_mismatch() {
+        let (f, source, expected) = tk03b_junction_source(true);
+        let dst = f.0.join("payload");
+        let native = copy_file_native_windows(&source, &dst, &expected);
+        assert!(native.result.is_err(), "native copy accepted B through junction with A's expected identity");
+        assert!(native.source_mismatch, "actual native source mismatch must be reported");
+        assert!(native.created.is_some(), "cancelled native copy must capture its created file identity");
+        assert!(!dst.exists(), "cancelled source mismatch must delete partial B bytes");
+        assert!(native.identity_error.is_none(), "{:?}", native.identity_error);
+    }
+
+    #[test]
+    fn tk03b_windows_g1_junction_source_matches() {
+        let (f, source, expected) = tk03b_junction_source(false);
+        let dst = f.0.join("payload");
+        let native = copy_file_native_windows(&source, &dst, &expected);
+        assert!(native.result.is_ok(), "{:?}", native.result);
+        assert!(!native.source_mismatch && !native.dest_mismatch);
+        assert!(native.identity_error.is_none(), "{:?}", native.identity_error);
+        assert!(native.created.unwrap().same_entry(&EntryIdentity::from_path(&dst).unwrap()));
+        assert_eq!(fs::read(&dst).unwrap(), b"A BYTES");
+    }
+
+    #[test]
+    fn tk03b_windows_g2_dangling_destination_cancelled() {
+        let f = Fixture::new();
+        let source = f.0.join("source.txt");
+        fs::write(&source, b"SOURCE").unwrap();
+        let expected = EntryIdentity::from_path(&source).unwrap();
+        let external = f.0.join("external.txt");
+        let mut stage = CopyStage::create(&f.0).unwrap();
+        let dst = stage.root.join("payload");
+        if let Err(error) = std::os::windows::fs::symlink_file(&external, &dst) {
+            if error.raw_os_error() == Some(1314) {
+                eprintln!("SKIP G2 dangling destination: symlink privilege unavailable: {error}");
+                stage.cleanup().unwrap();
+                return;
+            }
+            panic!("G2 symlink fixture failed: {error}");
+        }
+        let link_id = EntryIdentity::from_path(&dst).unwrap();
+        assert!(!external.exists());
+        let native = copy_file_native_windows(&source, &dst, &expected);
+        assert!(native.created.is_some(),
+            "ownership must be captured from the native destination handle even when the destination was redirected");
+        let created = native.created.as_ref().unwrap();
+        assert!(!created.same_entry(&link_id), "native ownership must not be captured from the substituted path");
+        stage.record_identity(&dst, created.clone());
+        let cleanup = stage.cleanup();
+        assert!(native.result.is_err(), "native copy accepted dangling destination and wrote external target");
+        assert!(native.dest_mismatch || native.result.is_err());
+        assert!(!external.exists(), "cancelled dangling destination left external bytes");
+        assert_eq!(fs::read_link(&dst).unwrap(), external);
+        assert!(link_id.unchanged_entry(&EntryIdentity::from_path(&dst).unwrap()));
+        assert!(cleanup.unwrap_err().contains("retained"));
+        fs::remove_file(&dst).unwrap();
+        fs::remove_dir(&stage.root).unwrap();
+    }
+
+    #[test]
+    fn tk03b_windows_g3_verify_destination_identity_and_type() {
+        let f = Fixture::new();
+        let dst = f.0.join("payload");
+        fs::write(&dst, b"X").unwrap();
+        let held = fs::File::open(&dst).unwrap();
+        let created = EntryIdentity::from_file(&held).unwrap();
+        assert!(verify_native_destination(&dst, &created).is_ok(), "unchanged destination rejected");
+        fs::remove_file(&dst).unwrap();
+        fs::write(&dst, b"DIFFERENT Y").unwrap();
+        drop(held);
+        assert!(!created.same_entry(&EntryIdentity::from_path(&dst).unwrap()), "replacement fixture reused identity");
+        assert!(verify_native_destination(&dst, &created).is_err(), "replacement destination accepted");
+        fs::remove_file(&dst).unwrap();
+        fs::create_dir(&dst).unwrap();
+        assert!(verify_native_destination(&dst, &created).is_err(), "directory destination accepted");
+        fs::remove_dir(&dst).unwrap();
+        let referent = f.0.join("referent.txt");
+        fs::write(&referent, b"REFERENT").unwrap();
+        if let Err(error) = std::os::windows::fs::symlink_file(&referent, &dst) {
+            if error.raw_os_error() == Some(1314) {
+                eprintln!("SKIP G3 reparse variant: symlink privilege unavailable: {error}");
+                return;
+            }
+            panic!("G3 reparse fixture failed: {error}");
+        }
+        let reparse_id = EntryIdentity::from_path(&dst).unwrap();
+        assert!(verify_native_destination(&dst, &reparse_id).is_err(), "reparse destination accepted");
+        assert_eq!(fs::read(&referent).unwrap(), b"REFERENT");
+    }
+
+    #[test]
+    fn tk03b_windows_g4_cleanup_keeps_replacement_removes_owned() {
+        for replace in [false, true] {
+            let f = Fixture::new();
+            let mut stage = CopyStage::create(&f.0).unwrap();
+            let dst = stage.root.join("payload");
+            fs::write(&dst, b"X").unwrap();
+            let created = EntryIdentity::from_path(&dst).unwrap();
+            stage.record_identity(&dst, created.clone());
+            if replace {
+                let held = fs::File::open(&dst).unwrap();
+                fs::remove_file(&dst).unwrap();
+                fs::write(&dst, b"REPLACEMENT Y").unwrap();
+                drop(held);
+                assert!(!created.same_entry(&EntryIdentity::from_path(&dst).unwrap()), "replacement fixture reused identity");
+            }
+            let cleanup = stage.cleanup();
+            if replace {
+                assert_eq!(fs::read(&dst).unwrap(), b"REPLACEMENT Y", "cleanup removed substituted entry");
+                assert!(cleanup.unwrap_err().contains("retained"));
+                fs::remove_file(&dst).unwrap();
+                fs::remove_dir(&stage.root).unwrap();
+            } else {
+                cleanup.unwrap();
+                assert!(!dst.exists());
+                assert!(!stage.root.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn tk03b_windows_g5_zero_byte_and_empty_stream_identity() {
+        for with_stream in [false, true] {
+            let f = Fixture::new();
+            let source = f.0.join("zero.txt");
+            let destination = f.0.join("destination");
+            fs::create_dir(&destination).unwrap();
+            fs::write(&source, b"").unwrap();
+            if with_stream { fs::write(tk03b_stream(&source, "empty"), b"").unwrap(); }
+            let copied = copy_into(&source, &destination).unwrap();
+            assert_eq!(fs::read(&copied).unwrap(), b"");
+            if with_stream { tk03b_assert_stream(&copied, "empty", b""); }
+            let mut stage = CopyStage::create(&destination).unwrap();
+            let payload = stage.root.join("payload");
+            stage.copy_entry(&source, &payload, &mut |_| {}, &mut |_| {}).unwrap();
+            assert!(stage.owned.get(&payload).expect("native copy must register zero-byte payload")
+                .same_entry(&EntryIdentity::from_path(&payload).unwrap()));
+            if with_stream { tk03b_assert_stream(&payload, "empty", b""); }
+            stage.cleanup().unwrap();
+            assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn tk03b_windows_g6_source_mismatch_leaves_no_payload() {
+        let (f, source, expected) = tk03b_junction_source(true);
+        let dst = f.0.join("payload");
+        let native = copy_file_native_windows(&source, &dst, &expected);
+        assert!(!dst.exists(), "source-mismatched native copy must leave no staging payload");
+        assert!(native.result.is_err());
+        assert!(native.source_mismatch);
+        assert!(native.created.is_some());
     }
 
     #[test]

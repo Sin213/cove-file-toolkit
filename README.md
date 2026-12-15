@@ -105,7 +105,7 @@ sha256sum -c Cove-File-Toolkit-<ver>-<artifact>.sha256
   copies only the first item: move items one at a time, or use Copy, and
   verify the copy before deleting any source. Same-drive Move is unaffected.
   See [`remove_copied_sources`](src-tauri/src/fileops.rs).
-- Copy and cross-drive Move do not preserve modification times (copies get a new time; Linux behaviour is unchanged from 1.2.8). On Windows, 1.2.8 copies kept timestamps and alternate data streams; the new staged copy does not (from code review, not tested on Windows).
+- Windows copies preserve modification time, attributes and NTFS alternate data streams as in 1.2.8 (NTFS destinations; other filesystems have not been verified). Linux copies still get a new modification time (unchanged from 1.2.8). Windows cross-drive Move still copies the data, retains the source and reports an error.
 - Rename, Undo Rename, Copy and Move are refused on filesystems that do not support no-replace rename (there is no overwriting fallback).
 - No code signing — Windows SmartScreen / macOS Gatekeeper will warn
 - Auto-update: only AppImage installs can self-update; other builds just link to the release page.
