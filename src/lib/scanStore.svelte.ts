@@ -66,6 +66,54 @@ export function getIndexState(): IndexJob {
   return indexState;
 }
 
+// Per-resource monotonic request guards so overlapping async refreshes
+// (mutations, tab switches, watchdog polls, scan completions) never overwrite
+// a fresher snapshot of one resource with a stale response, while keeping
+// stats, cacheInfo, and rootViews independent.
+let statsReqSeq = 0;
+let cacheInfoReqSeq = 0;
+let rootViewsReqSeq = 0;
+
+async function fetchStatsOrdered(): Promise<void> {
+  const seq = ++statsReqSeq;
+  try {
+    const stats = await getIndexStats();
+    if (seq === statsReqSeq) {
+      indexState.stats = stats;
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export async function refreshIndexCacheInfo(): Promise<CacheInfo | null> {
+  const seq = ++cacheInfoReqSeq;
+  try {
+    const info = await getCacheInfo();
+    if (seq === cacheInfoReqSeq) {
+      indexState.cacheInfo = info;
+    }
+    return indexState.cacheInfo;
+  } catch {
+    if (seq === cacheInfoReqSeq) {
+      indexState.cacheInfo = null;
+    }
+    return indexState.cacheInfo;
+  }
+}
+
+async function fetchRootViewsOrdered(): Promise<void> {
+  const seq = ++rootViewsReqSeq;
+  try {
+    const roots = await getIndexRoots();
+    if (seq === rootViewsReqSeq) {
+      indexState.rootViews = roots;
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 // ---------- Disk usage global state ----------
 export type DiskStatus = "idle" | "scanning" | "ready" | "error" | "cancelled";
 
@@ -176,7 +224,7 @@ export async function initScanListeners(): Promise<void> {
   listenersInited = true;
 
   unlisteners.push(
-    await listen<ScanProgress>("index.progress", (e) => {
+    await listen<ScanProgress>("index:progress", (e) => {
       const id = e.payload.job_id;
       // Drop stale events from jobs we've cancelled or that already
       // completed — without this guard, a late progress event flips the
@@ -191,7 +239,7 @@ export async function initScanListeners(): Promise<void> {
     }),
   );
   unlisteners.push(
-    await listen<ScanComplete>("index.complete", async (e) => {
+    await listen<ScanComplete>("index:complete", async (e) => {
       const id = e.payload.job_id;
       if (indexState.ignoredJobIds.has(id)) return;
       // Identity guard: don't apply a result for a scan that's been
@@ -213,19 +261,13 @@ export async function initScanListeners(): Promise<void> {
         ...indexState.ignoredJobIds,
         id,
       ]);
-      try {
-        indexState.stats = await getIndexStats();
-        indexState.cacheInfo = await getCacheInfo();
-        indexState.rootViews = await getIndexRoots();
-        indexState.prevTotal =
-          (indexState.stats?.total ?? 0) || indexState.prevTotal;
-      } catch {
-        /* ignore */
-      }
+      await refreshIndexStats();
+      indexState.prevTotal =
+        (indexState.stats?.total ?? 0) || indexState.prevTotal;
     }),
   );
   unlisteners.push(
-    await listen<{ job_id: string; error: string }>("index.error", (e) => {
+    await listen<{ job_id: string; error: string }>("index:error", (e) => {
       const id = e.payload?.job_id;
       if (id && indexState.ignoredJobIds.has(id)) return;
       if (indexState.jobId && id && id !== indexState.jobId) return;
@@ -244,7 +286,7 @@ export async function initScanListeners(): Promise<void> {
   );
 
   unlisteners.push(
-    await listen<DiskUsageProgress>("diskusage.progress", (e) => {
+    await listen<DiskUsageProgress>("diskusage:progress", (e) => {
       const id = e.payload.job_id;
       if (diskState.ignoredJobIds.has(id)) return;
       // If we already know our active jobId and this is a different scan,
@@ -258,7 +300,7 @@ export async function initScanListeners(): Promise<void> {
     }),
   );
   unlisteners.push(
-    await listen<DiskUsageComplete>("diskusage.complete", async (e) => {
+    await listen<DiskUsageComplete>("diskusage:complete", async (e) => {
       const id = e.payload.job_id;
       if (diskState.ignoredJobIds.has(id)) return;
       if (diskState.jobId && id !== diskState.jobId) return;
@@ -301,7 +343,7 @@ export async function initScanListeners(): Promise<void> {
     }),
   );
   unlisteners.push(
-    await listen<{ job_id: string; error: string }>("diskusage.error", (e) => {
+    await listen<{ job_id: string; error: string }>("diskusage:error", (e) => {
       const id = e.payload?.job_id;
       if (id && diskState.ignoredJobIds.has(id)) return;
       if (diskState.jobId && id && id !== diskState.jobId) return;
@@ -318,7 +360,7 @@ export async function initScanListeners(): Promise<void> {
 // ---- Index watchdog ---------------------------------------------------------
 // Defensive reconciliation: while the UI thinks a scan is running, poll the
 // backend's authoritative state on an interval. The backend's worker can
-// drop its `index.complete` emission when its job got replaced or cancelled
+// drop its `index:complete` emission when its job got replaced or cancelled
 // mid-flight (publish_guard re-validate fails, or the `still_active` check
 // fails). When that happens the frontend has no event to act on and would
 // otherwise be stuck on "Indexing — Starting…" until the user hits Cancel
@@ -350,7 +392,7 @@ export function stopIndexWatchdog(): void {
 // ---- Disk usage watchdog ----------------------------------------------------
 // Defensive reconciliation: while the UI thinks a scan is running, poll the
 // backend's authoritative state on an interval. If the backend reports the
-// scan finished but our event-driven path missed the diskusage.complete event
+// scan finished but our event-driven path missed the diskusage:complete event
 // (dropped event, listener race, slow JS event loop, the user reload race),
 // the watchdog hydrates the result and exits scanning state. The interval
 // auto-stops when status is no longer "scanning".
@@ -527,7 +569,7 @@ export async function startIndexScan(roots: string[]): Promise<void> {
   setTimeout(() => {
     syncIndexScanState().catch(() => {});
   }, 50);
-  // Defensive watchdog: if the backend later drops its index.complete
+  // Defensive watchdog: if the backend later drops its index:complete
   // emission (replaced/cancelled job whose still_active re-check fails),
   // the listener never fires. Without this the UI stays on "Indexing —
   // Starting…" until the user hits Cancel or switches tabs. The watchdog
@@ -555,28 +597,35 @@ export async function cancelIndexScan(): Promise<void> {
  * fast scan finishing before listener was wired). Never starts a scan.
  */
 export async function syncIndexScanState(): Promise<void> {
+  const statsSeq = ++statsReqSeq;
+  const rootsSeq = ++rootViewsReqSeq;
   let s;
   try {
     s = await getIndexScanState();
   } catch {
     return;
   }
-  // Always refresh stats from the snapshot — they're authoritative.
-  indexState.stats = {
-    total: s.total,
-    files: s.files,
-    dirs: s.dirs,
-    roots: s.roots,
-    indexed_at: s.indexed_at,
-  };
-  if (s.root_views) indexState.rootViews = s.root_views;
+  // Always refresh stats from the snapshot — guarded per-resource so a slow
+  // sync cannot overwrite a fresher post-mutation refresh.
+  if (statsSeq === statsReqSeq) {
+    indexState.stats = {
+      total: s.total,
+      files: s.files,
+      dirs: s.dirs,
+      roots: s.roots,
+      indexed_at: s.indexed_at,
+    };
+  }
+  if (s.root_views && rootsSeq === rootViewsReqSeq) {
+    indexState.rootViews = s.root_views;
+  }
 
   if (s.is_running) {
     // If the backend's active job is one we've already cancelled/finished
     // locally, treat it as terminal. The backend is mid-unwind; do NOT
     // resurrect it as active indexing — the user already cancelled, or
     // we already applied its completion. Leave the UI in its current
-    // ready/cancelled state. The forthcoming index.error/index.complete
+    // ready/cancelled state. The forthcoming index:error/index:complete
     // for this job will be filtered by the listeners (ignoredJobIds).
     if (
       s.current_job_id &&
@@ -597,7 +646,7 @@ export async function syncIndexScanState(): Promise<void> {
         indexState.status = "indexing";
       }
       // We adopted (or confirmed) an active backend scan. Make sure the
-      // watchdog is running so a later dropped index.complete (replaced/
+      // watchdog is running so a later dropped index:complete (replaced/
       // cancelled job) still recovers the UI without a tab switch. The
       // start fast-paths cover user-initiated scans; this covers reload
       // and Search-tab activation while a scan was already in flight.
@@ -610,29 +659,19 @@ export async function syncIndexScanState(): Promise<void> {
       indexState.jobId = null;
       indexState.error = "";
       indexState.progress = null;
-      indexState.status = s.total > 0 ? "ready" : "idle";
+      indexState.status = (indexState.stats?.total ?? s.total) > 0 ? "ready" : "idle";
       stopIndexWatchdog();
-      try {
-        indexState.cacheInfo = await getCacheInfo();
-      } catch {
-        /* ignore */
-      }
+      await refreshIndexCacheInfo();
     } else if (
       indexState.status === "idle" &&
-      s.total > 0 &&
-      indexState.stats &&
-      indexState.stats.total > 0
+      (indexState.stats?.total ?? 0) > 0
     ) {
       // Backend has data but we never picked it up — surface as ready.
       indexState.status = "ready";
     }
     // Even if we already think we're ready, refresh cache info so the
     // status bar reflects the latest indexed_at/roots.
-    try {
-      indexState.cacheInfo = await getCacheInfo();
-    } catch {
-      /* ignore */
-    }
+    await refreshIndexCacheInfo();
   }
 }
 
@@ -670,11 +709,7 @@ export async function startIndexAllRoots(): Promise<void> {
 }
 
 export async function refreshIndexRoots(): Promise<void> {
-  try {
-    indexState.rootViews = await getIndexRoots();
-  } catch {
-    /* ignore */
-  }
+  await fetchRootViewsOrdered();
 }
 
 export async function tryLoadCache(): Promise<boolean> {
@@ -698,9 +733,7 @@ export async function tryLoadCache(): Promise<boolean> {
       indexState.status = "idle";
       return false;
     }
-    indexState.stats = await getIndexStats();
-    indexState.cacheInfo = await getCacheInfo();
-    indexState.rootViews = await getIndexRoots();
+    await refreshIndexStats();
     if ((indexState.stats?.total ?? 0) === 0) {
       indexState.status = "idle";
       return false;
@@ -714,13 +747,11 @@ export async function tryLoadCache(): Promise<boolean> {
 }
 
 export async function refreshIndexStats(): Promise<void> {
-  try {
-    indexState.stats = await getIndexStats();
-    indexState.cacheInfo = await getCacheInfo();
-    indexState.rootViews = await getIndexRoots();
-  } catch {
-    /* ignore */
-  }
+  await Promise.all([
+    fetchStatsOrdered(),
+    refreshIndexCacheInfo(),
+    fetchRootViewsOrdered(),
+  ]);
 }
 
 /**
@@ -744,19 +775,16 @@ export async function resetIndexAfterCacheClear(): Promise<void> {
   indexState.error = "";
   indexState.progress = null;
   indexState.complete = null;
+  statsReqSeq++;
+  cacheInfoReqSeq++;
+  rootViewsReqSeq++;
   indexState.cacheInfo = null;
   indexState.stats = null;
   indexState.prevTotal = 0;
   // Pull authoritative numbers from the backend so any view that reads
   // stats/rootViews/cacheInfo (Settings, Search, Disk Usage status bar)
   // sees the post-clear zero state without an app restart.
-  try {
-    indexState.stats = await getIndexStats();
-    indexState.cacheInfo = await getCacheInfo();
-    indexState.rootViews = await getIndexRoots();
-  } catch {
-    /* ignore */
-  }
+  await refreshIndexStats();
 }
 
 // ---------- Disk usage actions ----------

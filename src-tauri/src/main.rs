@@ -2,6 +2,7 @@
 
 mod cache;
 mod diskusage;
+mod fileops;
 mod index;
 mod ipc;
 mod jobs;
@@ -18,14 +19,21 @@ mod walker;
 use std::sync::atomic::Ordering;
 
 fn main() {
-    // Before anything else: desktop launchers (Cove Nexus) hand children a
-    // /dev/null stderr, so without this every diagnostic below is lost.
-    logging::init();
-
-    // WebKitGTK's accelerated compositor can produce a blank window on some
-    // Linux GPU/driver combinations (notably when GBM buffer creation fails).
     #[cfg(target_os = "linux")]
-    std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+    {
+        // WebKitGTK's accelerated compositor can produce a blank window on some
+        // Linux GPU/driver combinations (notably when GBM buffer creation fails).
+        std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+
+        const DISABLE_DMABUF_RENDERER: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+        if should_disable_dmabuf_renderer(std::env::var_os(DISABLE_DMABUF_RENDERER)) {
+            std::env::set_var(DISABLE_DMABUF_RENDERER, "1");
+        }
+    }
+
+    // Desktop launchers (Cove Nexus) hand children a /dev/null stderr, so
+    // without this every diagnostic below is lost.
+    logging::init();
 
     let app_state = state::new_app_state();
     let close_to_tray_flag = app_state.close_to_tray.clone();
@@ -181,4 +189,26 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(target_os = "linux")]
+fn should_disable_dmabuf_renderer(existing_value: Option<std::ffi::OsString>) -> bool {
+    existing_value.is_none()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::should_disable_dmabuf_renderer;
+
+    #[test]
+    fn disables_dmabuf_renderer_when_unset() {
+        assert!(should_disable_dmabuf_renderer(None));
+    }
+
+    #[test]
+    fn preserves_explicit_dmabuf_renderer_values() {
+        assert!(!should_disable_dmabuf_renderer(Some("1".into())));
+        assert!(!should_disable_dmabuf_renderer(Some("0".into())));
+        assert!(!should_disable_dmabuf_renderer(Some("".into())));
+    }
 }

@@ -1,3 +1,4 @@
+use crate::fileops::{self, atomic_rename_no_replace, AtomicRenameError};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -465,9 +466,16 @@ fn detect_conflicts(previews: &mut [RenamePreviewItem], original_paths: &[String
             // In-batch swap/cycle — staging handles it.
             continue;
         }
-        if Path::new(&preview.new_path).exists() {
-            preview.status = "conflict".to_string();
-            preview.message = Some("Would overwrite existing file".to_string());
+        match fileops::entry_occupied(Path::new(&preview.new_path)) {
+            Ok(false) => {}
+            Ok(true) => {
+                preview.status = "conflict".to_string();
+                preview.message = Some("Would overwrite existing file".to_string());
+            }
+            Err(e) => {
+                preview.status = "conflict".to_string();
+                preview.message = Some(format!("Cannot check destination: {}", e));
+            }
         }
     }
 }
@@ -588,173 +596,6 @@ impl TempRegistry {
     }
 }
 
-/// Why an atomic no-overwrite rename refused or failed.
-#[derive(Debug)]
-enum AtomicRenameError {
-    /// `dst` already exists. The destination existence check and the move
-    /// were performed atomically by the kernel; `dst` was NOT touched and
-    /// `src` is untouched.
-    DestinationExists,
-    /// The host platform does not provide a directory-capable atomic
-    /// no-replace move primitive (or the kernel/filesystem rejected it).
-    /// `src` and `dst` were not modified.
-    Unsupported,
-    /// Filesystem error other than destination-exists or unsupported
-    /// (permissions, I/O, cross-device, etc.). `src` and `dst` were not
-    /// modified.
-    Io(io::Error),
-}
-
-impl std::fmt::Display for AtomicRenameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AtomicRenameError::DestinationExists => {
-                write!(f, "destination already exists")
-            }
-            AtomicRenameError::Unsupported => write!(
-                f,
-                "platform does not support an atomic directory-capable no-replace rename"
-            ),
-            AtomicRenameError::Io(e) => write!(f, "{}", e),
-        }
-    }
-}
-
-/// Atomically move `src` to `dst` WITHOUT ever overwriting `dst`. Supports
-/// both regular files and directories on platforms that expose a true
-/// no-replace move primitive.
-///
-/// `src` and `dst` must live on the same filesystem. In this module that
-/// invariant always holds because rollback temps live in a reserved
-/// subdirectory of the original's parent, created on the same volume.
-///
-/// Platform implementations:
-/// - Linux: `renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)`.
-///   Kernel-atomic and supported for both files and directories. If the
-///   syscall is unavailable (`ENOSYS`) or rejected (`EINVAL` from older
-///   kernels / filesystems that do not support the flag), we surface
-///   `Unsupported` instead of falling back to an overwriting rename.
-/// - Windows: `MoveFileW` (no flags). Without `MOVEFILE_REPLACE_EXISTING`
-///   it refuses to clobber an existing destination and natively supports
-///   directories on the same volume.
-/// - macOS: `renamex_np` with `RENAME_EXCL`. Same kernel-atomic guarantees
-///   as `renameat2(RENAME_NOREPLACE)` and supports directories.
-/// - Other platforms (BSDs, etc.): `Unsupported`. The caller leaves the
-///   temp/current path in place and reports the recovery details rather
-///   than risk an overwriting rename.
-#[cfg(target_os = "linux")]
-fn atomic_rename_no_replace(src: &Path, dst: &Path) -> Result<(), AtomicRenameError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let src_c = CString::new(src.as_os_str().as_bytes())
-        .map_err(|e| AtomicRenameError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes())
-        .map_err(|e| AtomicRenameError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-
-    // RENAME_NOREPLACE is defined in <linux/fs.h>; libc may not expose it
-    // on older targets, so define it locally.
-    const RENAME_NOREPLACE: libc::c_uint = 1;
-
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            src_c.as_ptr(),
-            libc::AT_FDCWD,
-            dst_c.as_ptr(),
-            RENAME_NOREPLACE,
-        )
-    };
-
-    if ret == 0 {
-        return Ok(());
-    }
-
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Err(AtomicRenameError::DestinationExists),
-        // ENOSYS: kernel too old. EINVAL: filesystem rejects the flag
-        // (e.g. some older overlay/network filesystems). EOPNOTSUPP /
-        // ENOTSUP: same intent. Treat all as "no safe primitive here" so
-        // the caller falls back to preserving the temp path.
-        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => {
-            Err(AtomicRenameError::Unsupported)
-        }
-        _ => Err(AtomicRenameError::Io(err)),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn atomic_rename_no_replace(src: &Path, dst: &Path) -> Result<(), AtomicRenameError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let src_c = CString::new(src.as_os_str().as_bytes())
-        .map_err(|e| AtomicRenameError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes())
-        .map_err(|e| AtomicRenameError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-
-    // RENAME_EXCL = 0x4 — fail if dst exists. Atomic, file + directory
-    // capable on APFS/HFS+.
-    const RENAME_EXCL: libc::c_uint = 0x0000_0004;
-
-    extern "C" {
-        fn renamex_np(
-            from: *const libc::c_char,
-            to: *const libc::c_char,
-            flags: libc::c_uint,
-        ) -> libc::c_int;
-    }
-
-    let ret = unsafe { renamex_np(src_c.as_ptr(), dst_c.as_ptr(), RENAME_EXCL) };
-    if ret == 0 {
-        return Ok(());
-    }
-
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::EEXIST) | Some(libc::ENOTEMPTY) => Err(AtomicRenameError::DestinationExists),
-        Some(libc::ENOSYS) | Some(libc::ENOTSUP) | Some(libc::EOPNOTSUPP)
-        | Some(libc::EINVAL) => Err(AtomicRenameError::Unsupported),
-        _ => Err(AtomicRenameError::Io(err)),
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn atomic_rename_no_replace(src: &Path, dst: &Path) -> Result<(), AtomicRenameError> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{
-        ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GetLastError,
-    };
-    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
-
-    fn to_wide(p: &Path) -> Vec<u16> {
-        let mut v: Vec<u16> = p.as_os_str().encode_wide().collect();
-        v.push(0);
-        v
-    }
-
-    let src_w = to_wide(src);
-    let dst_w = to_wide(dst);
-
-    let ok = unsafe { MoveFileW(src_w.as_ptr(), dst_w.as_ptr()) };
-    if ok != 0 {
-        return Ok(());
-    }
-
-    let code = unsafe { GetLastError() };
-    match code {
-        ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS => Err(AtomicRenameError::DestinationExists),
-        _ => Err(AtomicRenameError::Io(io::Error::from_raw_os_error(code as i32))),
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn atomic_rename_no_replace(_src: &Path, _dst: &Path) -> Result<(), AtomicRenameError> {
-    Err(AtomicRenameError::Unsupported)
-}
-
 /// Move `temp` back to `original` using an atomic no-overwrite primitive.
 /// Returns `Err(reason)` when the original is occupied, the platform lacks
 /// a safe directory-capable no-replace primitive, or the move fails for
@@ -772,6 +613,11 @@ fn restore_no_overwrite(temp: &Path, original: &Path) -> Result<(), String> {
             "atomic directory-capable no-replace rename is not supported on this platform"
                 .to_string(),
         ),
+        Err(AtomicRenameError::CrossDevice) => Err(format!(
+            "atomic no-overwrite restore '{}' -> '{}' cannot cross filesystems",
+            temp.display(),
+            original.display()
+        )),
         Err(AtomicRenameError::Io(e)) => Err(format!(
             "atomic no-overwrite restore '{}' -> '{}' failed: {}",
             temp.display(),
@@ -899,13 +745,108 @@ fn format_rollback_error(
     out
 }
 
+#[derive(Debug)]
+pub(crate) struct ApplyRenameOutcome {
+    pub records: Option<Vec<RenameRecord>>,
+    /// Public original/final paths whose filesystem state may have changed
+    /// (empty when validation/probe failed before staging or nothing needed
+    /// renaming; includes staged public paths even after a clean rollback so
+    /// concurrent scans that walked during staging cannot drop restored
+    /// originals). Never includes private staging directories.
+    pub affected_public_paths: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UndoRenameOutcome {
+    pub applied: Vec<RenameRecord>,
+    pub error: Option<String>,
+}
+
+fn collect_unique_public_paths(
+    staged: &[StagedRename],
+    records: &[RenameRecord],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in staged {
+        if seen.insert(s.original.clone()) {
+            out.push(s.original.clone());
+        }
+    }
+    for r in records {
+        if seen.insert(r.original.clone()) {
+            out.push(r.original.clone());
+        }
+        if seen.insert(r.renamed.clone()) {
+            out.push(r.renamed.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn apply_rename(previews: &[RenamePreviewItem]) -> Result<Vec<RenameRecord>, String> {
+    apply_rename_inner(
+        previews,
+        fileops::probe_no_replace,
+        atomic_rename_no_replace,
+        |_| {},
+    )
+}
+
+pub(crate) fn apply_rename_outcome(previews: &[RenamePreviewItem]) -> ApplyRenameOutcome {
+    apply_rename_outcome_inner(
+        previews,
+        fileops::probe_no_replace,
+        atomic_rename_no_replace,
+        |_| {},
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn apply_rename_outcome_before_publish(
+    previews: &[RenamePreviewItem],
+    before_publish: impl FnMut(&str),
+) -> ApplyRenameOutcome {
+    apply_rename_outcome_inner(
+        previews,
+        fileops::probe_no_replace,
+        atomic_rename_no_replace,
+        before_publish,
+    )
+}
+
+#[cfg(test)]
+fn apply_rename_inner(
+    previews: &[RenamePreviewItem],
+    probe: impl FnMut(&Path) -> Result<(), AtomicRenameError>,
+    publish: impl FnMut(&Path, &Path) -> Result<(), AtomicRenameError>,
+    before_publish: impl FnMut(&str),
+) -> Result<Vec<RenameRecord>, String> {
+    let outcome = apply_rename_outcome_inner(previews, probe, publish, before_publish);
+    match outcome.records {
+        Some(records) => Ok(records),
+        None => Err(outcome.error.unwrap_or_default()),
+    }
+}
+
+fn apply_rename_outcome_inner(
+    previews: &[RenamePreviewItem],
+    mut probe: impl FnMut(&Path) -> Result<(), AtomicRenameError>,
+    mut publish: impl FnMut(&Path, &Path) -> Result<(), AtomicRenameError>,
+    mut before_publish: impl FnMut(&str),
+) -> ApplyRenameOutcome {
     for p in previews {
         if p.status == "error" || p.status == "conflict" {
-            return Err(format!(
-                "Cannot apply: '{}' has status '{}'",
-                p.original_name, p.status
-            ));
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: Vec::new(),
+                error: Some(format!(
+                    "Cannot apply: '{}' has status '{}'",
+                    p.original_name, p.status
+                )),
+            };
         }
     }
 
@@ -919,10 +860,49 @@ pub fn apply_rename(previews: &[RenamePreviewItem]) -> Result<Vec<RenameRecord>,
         .collect();
 
     if ops.is_empty() {
-        return Ok(Vec::new());
+        return ApplyRenameOutcome {
+            records: Some(Vec::new()),
+            affected_public_paths: Vec::new(),
+            error: None,
+        };
     }
 
     let mut registry = TempRegistry::new();
+
+    // Reserve every needed parent before probing, and probe every reservation
+    // before any user source moves. Refusal leaves all originals untouched.
+    for p in &ops {
+        let reservation = Path::new(&p.original_path)
+            .parent()
+            .ok_or_else(|| format!("'{}' has no parent directory", p.original_path))
+            .and_then(|parent| registry.reserve_for(parent).map(|_| ()));
+        if let Err(e) = reservation {
+            let leftovers = registry.cleanup_empty();
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: Vec::new(),
+                error: Some(format_rollback_error(e, &[], &leftovers)),
+            };
+        }
+    }
+    for dir in registry.dirs.values() {
+        if let Err(e) = probe(&dir.path) {
+            let leftovers = registry.cleanup_empty();
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: Vec::new(),
+                error: Some(format_rollback_error(
+                    format!(
+                        "Atomic no-replace capability probe in '{}' failed: {}",
+                        dir.path.display(),
+                        e
+                    ),
+                    &[],
+                    &leftovers,
+                )),
+            };
+        }
+    }
 
     // Stage 1: rename every source into its parent's reserved temp dir.
     // The reserved dir is created with `fs::create_dir`, which is atomic
@@ -938,21 +918,31 @@ pub fn apply_rename(previews: &[RenamePreviewItem]) -> Result<Vec<RenameRecord>,
                 Err(e) => {
                     let rb = rollback_full(&mut registry, &[], &staged, 0);
                     let leftovers = registry.cleanup_empty();
-                    return Err(format_rollback_error(
-                        format!("Cannot reserve temp for '{}': {}", p.original_name, e),
-                        &rb,
-                        &leftovers,
-                    ));
+                    let affected = collect_unique_public_paths(&staged, &[]);
+                    return ApplyRenameOutcome {
+                        records: None,
+                        affected_public_paths: affected,
+                        error: Some(format_rollback_error(
+                            format!("Cannot reserve temp for '{}': {}", p.original_name, e),
+                            &rb,
+                            &leftovers,
+                        )),
+                    };
                 }
             };
         if let Err(e) = std::fs::rename(&p.original_path, &temp_path) {
             let rb = rollback_full(&mut registry, &[], &staged, 0);
             let leftovers = registry.cleanup_empty();
-            return Err(format_rollback_error(
-                format!("Failed to stage '{}': {}", p.original_name, e),
-                &rb,
-                &leftovers,
-            ));
+            let affected = collect_unique_public_paths(&staged, &[]);
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: affected,
+                error: Some(format_rollback_error(
+                    format!("Failed to stage '{}': {}", p.original_name, e),
+                    &rb,
+                    &leftovers,
+                )),
+            };
         }
         staged.push(StagedRename {
             original: p.original_path.clone(),
@@ -962,28 +952,28 @@ pub fn apply_rename(previews: &[RenamePreviewItem]) -> Result<Vec<RenameRecord>,
         });
     }
 
-    // Stage 2: temp -> final. Defensive existence check guards against any
-    // collision the preview missed (e.g. an unrelated file appeared on disk
-    // between preview and apply).
+    // Stage 2: atomically publish temp -> final without replacing any entry.
     let mut records: Vec<RenameRecord> = Vec::with_capacity(staged.len());
     for (i, s) in staged.iter().enumerate() {
-        if Path::new(&s.final_path).exists() {
+        before_publish(&s.final_path);
+        if let Err(e) = publish(Path::new(&s.temp), Path::new(&s.final_path)) {
             let rb = rollback_full(&mut registry, &records, &staged, i);
             let leftovers = registry.cleanup_empty();
-            return Err(format_rollback_error(
-                format!("Refusing to overwrite existing file: {}", s.final_path),
-                &rb,
-                &leftovers,
-            ));
-        }
-        if let Err(e) = std::fs::rename(&s.temp, &s.final_path) {
-            let rb = rollback_full(&mut registry, &records, &staged, i);
-            let leftovers = registry.cleanup_empty();
-            return Err(format_rollback_error(
-                format!("Failed to rename '{}': {}", s.original_name, e),
-                &rb,
-                &leftovers,
-            ));
+            let primary = match e {
+                AtomicRenameError::DestinationExists => {
+                    format!("Refusing to overwrite existing file: {}", s.final_path)
+                }
+                other => format!(
+                    "Failed to rename '{}' to '{}': {}",
+                    s.original_name, s.final_path, other
+                ),
+            };
+            let affected = collect_unique_public_paths(&staged, &records);
+            return ApplyRenameOutcome {
+                records: None,
+                affected_public_paths: affected,
+                error: Some(format_rollback_error(primary, &rb, &leftovers)),
+            };
         }
         records.push(RenameRecord {
             original: s.original.clone(),
@@ -996,15 +986,48 @@ pub fn apply_rename(previews: &[RenamePreviewItem]) -> Result<Vec<RenameRecord>,
     // them so the user can investigate manually.
     let _ = registry.cleanup_empty();
 
-    Ok(records)
+    let affected_public_paths = collect_unique_public_paths(&[], &records);
+    ApplyRenameOutcome {
+        records: Some(records),
+        affected_public_paths,
+        error: None,
+    }
 }
 
-pub fn undo_rename(records: &[RenameRecord]) -> Result<(), String> {
+pub(crate) fn undo_rename_outcome_with(
+    records: &[RenameRecord],
+    mut before_step: impl FnMut(&RenameRecord),
+) -> UndoRenameOutcome {
+    let mut applied = Vec::new();
     for record in records.iter().rev() {
-        std::fs::rename(&record.renamed, &record.original)
-            .map_err(|e| format!("Failed to undo '{}': {}", record.renamed, e))?;
+        before_step(record);
+        match atomic_rename_no_replace(Path::new(&record.renamed), Path::new(&record.original)) {
+            Ok(()) => applied.push(record.clone()),
+            Err(error) => {
+                let reason = match error {
+                    AtomicRenameError::DestinationExists => {
+                        "the original name is occupied. Nothing was overwritten".to_string()
+                    }
+                    other => other.to_string(),
+                };
+                let error = format!(
+                    "Failed to undo '{}' to '{}' because {reason}. {} of {} renames were undone. The rest were left unchanged.",
+                    record.renamed,
+                    record.original,
+                    applied.len(),
+                    records.len(),
+                );
+                return UndoRenameOutcome {
+                    applied,
+                    error: Some(error),
+                };
+            }
+        }
     }
-    Ok(())
+    UndoRenameOutcome {
+        applied,
+        error: None,
+    }
 }
 
 #[cfg(test)]
@@ -1026,6 +1049,491 @@ mod tests {
 
     fn touch(p: &PathBuf, contents: &str) {
         fs::write(p, contents).unwrap();
+    }
+
+    fn apply_undo_fixture(dir: &Path, names: &[(&str, &str)]) -> Vec<RenameRecord> {
+        let previews: Vec<_> = names
+            .iter()
+            .map(|&(from, to)| RenamePreviewItem {
+                original_path: dir.join(from).to_string_lossy().into_owned(),
+                original_name: from.into(),
+                new_name: to.into(),
+                new_path: dir.join(to).to_string_lossy().into_owned(),
+                status: "ok".into(),
+                message: None,
+            })
+            .collect();
+        apply_rename(&previews).unwrap()
+    }
+
+    fn assert_undo_refused(
+        outcome: &UndoRenameOutcome,
+        blocked: &RenameRecord,
+        undone: usize,
+        total: usize,
+    ) {
+        assert_eq!(outcome.applied.len(), undone);
+        let error = outcome.error.as_deref().expect("undo should be refused");
+        assert!(
+            error.starts_with(&format!(
+                "Failed to undo '{}' to '{}'",
+                blocked.renamed, blocked.original
+            )),
+            "{error}"
+        );
+        assert!(error.contains("the original name is occupied"), "{error}");
+        assert!(error.contains("Nothing was overwritten"), "{error}");
+        assert!(
+            error.contains(&format!("{undone} of {total} renames were undone")),
+            "{error}"
+        );
+        assert!(error.contains("The rest were left unchanged"), "{error}");
+    }
+
+    fn assert_undo_files(dir: &Path, expected: &[(&str, &str)]) {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), expected.len());
+        for &(name, contents) in expected {
+            assert_eq!(
+                fs::read_to_string(dir.join(name)).unwrap(),
+                contents,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_refuses_recreated_original() {
+        let dir = tmp_dir("undo_recreated");
+        touch(&dir.join("original.txt"), "original contents");
+        let records = apply_undo_fixture(&dir, &[("original.txt", "renamed.txt")]);
+        touch(&dir.join("original.txt"), "new contents");
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert_undo_refused(&outcome, &records[0], 0, 1);
+        assert_undo_files(
+            &dir,
+            &[
+                ("original.txt", "new contents"),
+                ("renamed.txt", "original contents"),
+            ],
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_refuses_overlapping_batches() {
+        let swap = [("a.txt", "b.txt"), ("b.txt", "a.txt")];
+        let cycle = [("a.txt", "b.txt"), ("b.txt", "c.txt"), ("c.txt", "a.txt")];
+        let shift = [("1.txt", "2.txt"), ("2.txt", "3.txt")];
+        for (label, names) in [
+            ("swap", &swap[..]),
+            ("cycle", &cycle[..]),
+            ("shift", &shift[..]),
+        ] {
+            let dir = tmp_dir(label);
+            for &(name, _) in names {
+                touch(&dir.join(name), name);
+            }
+            let records = apply_undo_fixture(&dir, names);
+
+            let outcome = undo_rename_outcome_with(&records, |_| {});
+
+            assert_undo_refused(&outcome, records.last().unwrap(), 0, names.len());
+            let expected: Vec<_> = names.iter().map(|&(from, to)| (to, from)).collect();
+            assert_undo_files(&dir, &expected);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn undo_refuses_prefix_overlap() {
+        let dir = tmp_dir("undo_prefix_overlap");
+        let paths = ["a.txt", "x_a.txt"].map(|name| {
+            let path = dir.join(name);
+            touch(&path, name);
+            path.to_string_lossy().into_owned()
+        });
+        let previews = preview_rename(&paths, &[RenameRule::Prefix { text: "x_".into() }]);
+        let records = apply_rename(&previews).unwrap();
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert_undo_refused(&outcome, &records[1], 0, 2);
+        assert_undo_files(&dir, &[("x_a.txt", "a.txt"), ("x_x_a.txt", "x_a.txt")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_restores_prefix_overlap_in_reverse_selection_order() {
+        let dir = tmp_dir("undo_prefix_overlap_reverse");
+        let paths = ["x_a.txt", "a.txt"].map(|name| {
+            let path = dir.join(name);
+            touch(&path, name);
+            path.to_string_lossy().into_owned()
+        });
+        let previews = preview_rename(&paths, &[RenameRule::Prefix { text: "x_".into() }]);
+        let records = apply_rename(&previews).unwrap();
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.applied.len(), 2);
+        assert_undo_files(&dir, &[("a.txt", "a.txt"), ("x_a.txt", "x_a.txt")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_restores_unique_batch_with_directory() {
+        let dir = tmp_dir("undo_unique");
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        touch(&folder.join("child.txt"), "child contents");
+        touch(&dir.join("a.txt"), "A");
+        touch(&dir.join("b.txt"), "B");
+        let records = apply_undo_fixture(
+            &dir,
+            &[
+                ("a.txt", "x_a.txt"),
+                ("b.txt", "x_b.txt"),
+                ("folder", "x_folder"),
+            ],
+        );
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert_eq!(outcome.applied.len(), 3);
+        for (applied, expected) in outcome.applied.iter().zip(records.iter().rev()) {
+            assert_eq!(applied.original, expected.original);
+            assert_eq!(applied.renamed, expected.renamed);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "A");
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "B");
+        assert_undo_files(&folder, &[("child.txt", "child contents")]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_stops_after_restoring_only_the_unrelated_rename() {
+        let dir = tmp_dir("undo_mixed");
+        touch(&dir.join("a.txt"), "A");
+        touch(&dir.join("b.txt"), "B");
+        touch(&dir.join("plain.txt"), "plain contents");
+        let records = apply_undo_fixture(
+            &dir,
+            &[
+                ("a.txt", "b.txt"),
+                ("b.txt", "a.txt"),
+                ("plain.txt", "renamed.txt"),
+            ],
+        );
+        let mut attempted = Vec::new();
+
+        let outcome = undo_rename_outcome_with(&records, |record| {
+            attempted.push(record.renamed.clone());
+        });
+
+        assert_undo_refused(&outcome, &records[1], 1, 3);
+        assert_eq!(
+            attempted,
+            [records[2].renamed.clone(), records[1].renamed.clone()]
+        );
+        assert_eq!(outcome.applied[0].original, records[2].original);
+        assert_eq!(outcome.applied[0].renamed, records[2].renamed);
+        assert_undo_files(
+            &dir,
+            &[
+                ("a.txt", "B"),
+                ("b.txt", "A"),
+                ("plain.txt", "plain contents"),
+            ],
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_refuses_dangling_symlink_at_original_path() {
+        let dir = tmp_dir("undo_symlink");
+        touch(&dir.join("original"), "original contents");
+        let records = apply_undo_fixture(&dir, &[("original", "renamed")]);
+        let original = dir.join("original");
+        std::os::unix::fs::symlink("missing-target", &original).unwrap();
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert_undo_refused(&outcome, &records[0], 0, 1);
+        assert_eq!(
+            fs::read_link(&original).unwrap(),
+            Path::new("missing-target")
+        );
+        assert!(!original.exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("renamed")).unwrap(),
+            "original contents"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_refuses_directory_at_original_path() {
+        let dir = tmp_dir("undo_directory");
+        let original = dir.join("original");
+        fs::create_dir(&original).unwrap();
+        touch(&original.join("child.txt"), "child contents");
+        let records = apply_undo_fixture(&dir, &[("original", "renamed")]);
+        fs::create_dir(&original).unwrap();
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert_undo_refused(&outcome, &records[0], 0, 1);
+        assert_undo_files(&original, &[]);
+        assert_undo_files(&dir.join("renamed"), &[("child.txt", "child contents")]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_reports_io_reason_for_missing_renamed_path() {
+        let dir = tmp_dir("undo_io_failure");
+        let missing = dir.join("missing.txt");
+        let original = dir.join("original.txt");
+        let records = [RenameRecord {
+            original: original.to_string_lossy().into_owned(),
+            renamed: missing.to_string_lossy().into_owned(),
+        }];
+        let Err(AtomicRenameError::Io(reason)) = atomic_rename_no_replace(&missing, &original)
+        else {
+            panic!("expected a missing source to yield an I/O error");
+        };
+
+        let outcome = undo_rename_outcome_with(&records, |_| {});
+
+        assert!(outcome.applied.is_empty());
+        let error = outcome.error.unwrap();
+        assert!(error.starts_with("Failed to undo"), "{error}");
+        assert!(error.contains(&reason.to_string()), "{error}");
+        assert!(!error.contains("the original name is occupied"), "{error}");
+        assert!(!error.contains("Nothing was overwritten"), "{error}");
+        assert!(error.contains("0 of 1 renames were undone"), "{error}");
+        assert_undo_files(&dir, &[]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct PublicationFixture(PathBuf);
+
+    impl PublicationFixture {
+        fn new() -> Self {
+            let dir = tmp_dir("publication");
+            fs::write(dir.join("src"), b"S").unwrap();
+            Self(dir)
+        }
+
+        fn previews(&self) -> Vec<RenamePreviewItem> {
+            preview_rename(
+                &[self.0.join("src").to_string_lossy().into_owned()],
+                &[RenameRule::Replace {
+                    from: "src".into(),
+                    to: "dst".into(),
+                    case_sensitive: true,
+                    stem_only: false,
+                }],
+            )
+        }
+
+        fn assert_clean(&self, expected: usize) {
+            assert_eq!(fs::read_dir(&self.0).unwrap().count(), expected);
+        }
+    }
+
+    impl Drop for PublicationFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tk03a_a1_bulk_preserves_late_dangling_destination() {
+        let f = PublicationFixture::new();
+        let previews = f.previews();
+        assert_eq!(previews[0].status, "ok");
+        let dst = f.0.join("dst");
+        std::os::unix::fs::symlink("missing-target", &dst).unwrap();
+        let result = apply_rename(&previews);
+        eprintln!("A1 initial source=S; initial destination link=missing-target; result={:?}; source={:?}; destination bytes={:?}; destination link={:?}", result.as_ref().map(|r| r.len()), fs::read(f.0.join("src")), fs::read(&dst), fs::read_link(&dst));
+        assert!(result.is_err());
+        assert_eq!(fs::read(f.0.join("src")).unwrap(), b"S");
+        assert_eq!(fs::read_link(&dst).unwrap(), Path::new("missing-target"));
+        f.assert_clean(2);
+    }
+
+    #[test]
+    fn tk03a_a2_bulk_preserves_late_file_destination() {
+        let f = PublicationFixture::new();
+        let previews = f.previews();
+        let result = apply_rename_inner(
+            &previews,
+            fileops::probe_no_replace,
+            atomic_rename_no_replace,
+            |dst| fs::write(dst, b"D").unwrap(),
+        );
+        eprintln!(
+            "A2 initial source=S; hook destination=D; result={:?}; source={:?}; destination={:?}",
+            result.as_ref().map(|r| r.len()),
+            fs::read(f.0.join("src")),
+            fs::read(f.0.join("dst"))
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(f.0.join("src")).unwrap(), b"S");
+        assert_eq!(fs::read(f.0.join("dst")).unwrap(), b"D");
+        f.assert_clean(2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tk03a_dangling_preview_is_conflict() {
+        let f = PublicationFixture::new();
+        let dst = f.0.join("dst");
+        std::os::unix::fs::symlink("missing-target", &dst).unwrap();
+        let previews = f.previews();
+        eprintln!(
+            "dangling-preview source={:?}; destination link={:?}; status={}; message={:?}",
+            fs::read(f.0.join("src")),
+            fs::read_link(&dst),
+            previews[0].status,
+            previews[0].message
+        );
+        assert_eq!(previews[0].status, "conflict");
+        assert_eq!(
+            previews[0].message.as_deref(),
+            Some("Would overwrite existing file")
+        );
+        assert_eq!(fs::read_link(&dst).unwrap(), Path::new("missing-target"));
+        assert_eq!(fs::read(f.0.join("src")).unwrap(), b"S");
+        f.assert_clean(2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tk03a_preview_metadata_error_is_conflict() {
+        let f = PublicationFixture::new();
+        let blocker = f.0.join("not_a_directory");
+        fs::write(&blocker, b"KEEP").unwrap();
+        let mut previews = f.previews();
+        previews[0].new_path = blocker.join("child").to_string_lossy().into_owned();
+        let error = fs::symlink_metadata(&previews[0].new_path).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
+        let originals = [previews[0].original_path.clone()];
+        detect_conflicts(&mut previews, &originals);
+        assert_eq!(previews[0].status, "conflict");
+        assert_eq!(
+            previews[0].message,
+            Some(format!("Cannot check destination: {}", error))
+        );
+        assert_eq!(fs::read(&blocker).unwrap(), b"KEEP");
+        assert_eq!(fs::read(f.0.join("src")).unwrap(), b"S");
+        f.assert_clean(2);
+    }
+
+    #[test]
+    fn tk03a_bulk_probe_refuses_before_staging_all_parents() {
+        let a = PublicationFixture::new();
+        let b = PublicationFixture::new();
+        fs::write(b.0.join("src"), b"B").unwrap();
+        let mut previews = a.previews();
+        previews.extend(b.previews());
+        let mut probes = 0;
+        let mut publications = 0;
+        let result = apply_rename_inner(
+            &previews,
+            |dir| {
+                probes += 1;
+                // All parents must be reserved and all originals intact,
+                // including after the first successful capability probe.
+                assert_eq!(fs::read(a.0.join("src")).unwrap(), b"S");
+                assert_eq!(fs::read(b.0.join("src")).unwrap(), b"B");
+                a.assert_clean(2);
+                b.assert_clean(2);
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+                if probes == 1 {
+                    fileops::probe_no_replace(dir)
+                } else {
+                    Err(AtomicRenameError::Unsupported)
+                }
+            },
+            |src, dst| {
+                publications += 1;
+                atomic_rename_no_replace(src, dst)
+            },
+            |_| {},
+        );
+        assert!(result.unwrap_err().contains("capability probe"));
+        assert_eq!(probes, 2);
+        assert_eq!(publications, 0);
+        assert_eq!(fs::read(a.0.join("src")).unwrap(), b"S");
+        assert_eq!(fs::read(b.0.join("src")).unwrap(), b"B");
+        assert!(!fileops::entry_occupied(&a.0.join("dst")).unwrap());
+        assert!(!fileops::entry_occupied(&b.0.join("dst")).unwrap());
+        a.assert_clean(1);
+        b.assert_clean(1);
+    }
+
+    fn assert_bulk_publication_refusal(cross_device: bool) {
+        let a = PublicationFixture::new();
+        let b = PublicationFixture::new();
+        fs::write(b.0.join("src"), b"B").unwrap();
+        let mut previews = a.previews();
+        previews.extend(b.previews());
+        let mut publications = 0;
+        let result = apply_rename_inner(
+            &previews,
+            fileops::probe_no_replace,
+            |src, dst| {
+                publications += 1;
+                assert_eq!(
+                    fs::read(src).unwrap(),
+                    if publications == 1 { b"S" } else { b"B" }
+                );
+                if publications == 1 {
+                    atomic_rename_no_replace(src, dst)
+                } else if cross_device {
+                    Err(AtomicRenameError::CrossDevice)
+                } else {
+                    Err(AtomicRenameError::Unsupported)
+                }
+            },
+            |_| {
+                assert!(!fileops::entry_occupied(&a.0.join("src")).unwrap());
+                assert!(!fileops::entry_occupied(&b.0.join("src")).unwrap());
+            },
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains(if cross_device {
+            "cannot cross filesystems"
+        } else {
+            "unavailable or was rejected"
+        }));
+        assert_eq!(publications, 2);
+        assert_eq!(fs::read(a.0.join("src")).unwrap(), b"S");
+        assert_eq!(fs::read(b.0.join("src")).unwrap(), b"B");
+        assert!(!fileops::entry_occupied(&a.0.join("dst")).unwrap());
+        assert!(!fileops::entry_occupied(&b.0.join("dst")).unwrap());
+        a.assert_clean(1);
+        b.assert_clean(1);
+    }
+
+    #[test]
+    fn tk03a_bulk_unsupported_publication_has_no_fallback() {
+        assert_bulk_publication_refusal(false);
+    }
+
+    #[test]
+    fn tk03a_bulk_cross_device_publication_has_no_fallback() {
+        assert_bulk_publication_refusal(true);
     }
 
     #[test]
@@ -1332,119 +1840,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn atomic_rename_no_replace_refuses_occupied_destination() {
-        // The atomic primitive must surface `DestinationExists` without
-        // touching the destination's contents and without removing the
-        // source — leaving the temp file fully recoverable.
-        let dir = tmp_dir("atomic_dst_exists");
-        let src = dir.join("src.txt");
-        let dst = dir.join("dst.txt");
-        touch(&src, "SRC");
-        touch(&dst, "DST_PRESERVED");
-
-        let err = atomic_rename_no_replace(&src, &dst)
-            .expect_err("must refuse to overwrite an occupied destination");
-        assert!(
-            matches!(err, AtomicRenameError::DestinationExists),
-            "expected DestinationExists, got {:?}",
-            err
-        );
-        assert_eq!(
-            fs::read_to_string(&dst).unwrap(),
-            "DST_PRESERVED",
-            "destination contents must not be touched"
-        );
-        assert_eq!(
-            fs::read_to_string(&src).unwrap(),
-            "SRC",
-            "source must remain available for manual recovery"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn atomic_rename_no_replace_moves_to_free_destination() {
-        // Sanity check: when the destination is free, the helper must move
-        // the data and unlink the source.
-        let dir = tmp_dir("atomic_dst_free");
-        let src = dir.join("src.txt");
-        let dst = dir.join("dst.txt");
-        touch(&src, "PAYLOAD");
-
-        atomic_rename_no_replace(&src, &dst).expect("must succeed when dst is free");
-        assert!(!src.exists(), "source must be unlinked after success");
-        assert_eq!(fs::read_to_string(&dst).unwrap(), "PAYLOAD");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn atomic_rename_no_replace_moves_directory_to_free_destination() {
-        // Directories must be restored as well as regular files. The
-        // hard_link-based implementation could not satisfy this; the
-        // platform no-replace primitive must.
-        let dir = tmp_dir("atomic_dir_free");
-        let src = dir.join("src_dir");
-        let dst = dir.join("dst_dir");
-        fs::create_dir(&src).unwrap();
-        fs::write(src.join("inside.txt"), "PAYLOAD").unwrap();
-
-        match atomic_rename_no_replace(&src, &dst) {
-            Ok(()) => {
-                assert!(!src.exists(), "source dir must be gone after success");
-                assert!(dst.is_dir(), "dst dir must exist after success");
-                assert_eq!(
-                    fs::read_to_string(dst.join("inside.txt")).unwrap(),
-                    "PAYLOAD",
-                    "directory contents must be preserved verbatim"
-                );
-            }
-            Err(AtomicRenameError::Unsupported) => {
-                // Acceptable on platforms without a directory-capable
-                // no-replace primitive — the helper must still leave src
-                // intact instead of clobbering anything.
-                assert!(src.is_dir(), "src dir must be untouched on Unsupported");
-                assert!(!dst.exists(), "dst must not be created on Unsupported");
-            }
-            Err(other) => panic!("unexpected error moving directory: {:?}", other),
-        }
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn atomic_rename_no_replace_refuses_occupied_directory_destination() {
-        // An occupied directory destination must surface DestinationExists
-        // and leave both the source directory and the destination contents
-        // intact.
-        let dir = tmp_dir("atomic_dir_exists");
-        let src = dir.join("src_dir");
-        let dst = dir.join("dst_dir");
-        fs::create_dir(&src).unwrap();
-        fs::write(src.join("inside.txt"), "SRC_INSIDE").unwrap();
-        fs::create_dir(&dst).unwrap();
-        fs::write(dst.join("keep.txt"), "DST_PRESERVED").unwrap();
-
-        match atomic_rename_no_replace(&src, &dst) {
-            Err(AtomicRenameError::DestinationExists) => {}
-            Err(AtomicRenameError::Unsupported) => {
-                // Acceptable on unsupported platforms; src/dst must both
-                // remain untouched.
-            }
-            other => panic!("expected DestinationExists or Unsupported, got {:?}", other),
-        }
-        assert!(src.is_dir(), "source directory must remain available");
-        assert_eq!(
-            fs::read_to_string(src.join("inside.txt")).unwrap(),
-            "SRC_INSIDE"
-        );
-        assert!(dst.is_dir(), "destination directory must remain in place");
-        assert_eq!(
-            fs::read_to_string(dst.join("keep.txt")).unwrap(),
-            "DST_PRESERVED",
-            "destination contents must not be touched"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn rollback_restores_finalized_directory_when_original_is_free() {

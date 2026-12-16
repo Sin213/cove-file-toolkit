@@ -1,5 +1,5 @@
 use crate::diskusage::{DiskUsageScanState, DiskUsageTree};
-use crate::index::FileIndex;
+use crate::index::{FileIndex, IndexRemoval};
 use crate::ipc::IndexedSummary;
 use crate::jobs::JobManager;
 use crate::rename::RenameRecord;
@@ -10,6 +10,38 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
+
+/// Removal or partial-directory reconciliation intent recorded while an index
+/// scan job is active so scan publication strips entries that vanished mid-scan
+/// without dropping recreated or still-present paths.
+#[derive(Clone, Debug)]
+pub enum PendingScanRemoval {
+    /// Confirmed removal of a file, symlink, or real directory.
+    Removed {
+        probe_path: String,
+        removal: IndexRemoval,
+    },
+    /// A real-directory deletion failed partially; carries the per-root scan
+    /// publication generations observed at pre-operation capture so both
+    /// still-running scans AND any scan that published between capture and
+    /// reconciliation drop vanished newly walked descendants without touching
+    /// un-replaced roots' pre-existing entries.
+    PartialDirFailure {
+        dir_paths: Vec<String>,
+        pre_root_gens: HashMap<String, u64>,
+    },
+    /// Public filesystem region touched by a Cove mutation (rename, bulk
+    /// rename, undo rename, move, or copy). Reconciled against current
+    /// filesystem state under `publish_guard` so concurrent or multi-step
+    /// operations converge to actual disk state without replaying stale events.
+    RefreshRegion {
+        probe_path: String,
+        candidates: Vec<String>,
+        is_dir: bool,
+    },
+}
+
+pub type PendingScanRemovals = Option<(String, Vec<PendingScanRemoval>)>;
 
 pub struct AppStateInner {
     pub index: Arc<RwLock<FileIndex>>,
@@ -35,6 +67,13 @@ pub struct AppStateInner {
     /// `clear_cache` already deleted the file, leaving stale data on disk
     /// that startup hydration would resurrect on the next launch.
     pub publish_guard: Arc<tokio::sync::Mutex<()>>,
+    /// Removals confirmed while an index scan job is in flight, keyed by that
+    /// job's id. Leaf lock — never held across `.await`.
+    pub pending_scan_removals: Arc<Mutex<PendingScanRemovals>>,
+    /// Per-root monotonic generation incremented inside `publish_scan_result`
+    /// while holding `index.write()` for each root replaced by a completed
+    /// scan. Leaf lock — never held across `.await`.
+    pub root_scan_gen: Arc<Mutex<HashMap<String, u64>>>,
     /// Mirrors `Settings::close_to_tray` for synchronous reads from
     /// `on_window_event`, which cannot await the async settings RwLock.
     /// Updated on startup and whenever settings are saved.
@@ -88,13 +127,70 @@ pub fn new_app_state() -> AppState {
         current_index_job: Arc::new(RwLock::new(None)),
         root_runtime: Arc::new(RwLock::new(runtime)),
         publish_guard: Arc::new(tokio::sync::Mutex::new(())),
+        pending_scan_removals: Arc::new(Mutex::new(None)),
+        root_scan_gen: Arc::new(Mutex::new(HashMap::new())),
         close_to_tray,
         tray_available,
     })
 }
 
+#[cfg(test)]
+pub fn new_test_app_state(
+    index: FileIndex,
+    settings: Settings,
+    last_index: Option<IndexedSummary>,
+    root_runtime: HashMap<String, IndexRootRuntime>,
+) -> AppState {
+    Arc::new(AppStateInner {
+        index: Arc::new(RwLock::new(index)),
+        disk_usage: Arc::new(RwLock::new(None)),
+        disk_usage_job: Arc::new(RwLock::new(None)),
+        disk_usage_state: Arc::new(Mutex::new(DiskUsageScanState::idle())),
+        rename_history: Arc::new(RwLock::new(None)),
+        settings: Arc::new(RwLock::new(settings)),
+        jobs: JobManager::default(),
+        last_index: Arc::new(RwLock::new(last_index)),
+        current_index_job: Arc::new(RwLock::new(None)),
+        root_runtime: Arc::new(RwLock::new(root_runtime)),
+        publish_guard: Arc::new(tokio::sync::Mutex::new(())),
+        pending_scan_removals: Arc::new(Mutex::new(None)),
+        root_scan_gen: Arc::new(Mutex::new(HashMap::new())),
+        close_to_tray: Arc::new(AtomicBool::new(false)),
+        tray_available: Arc::new(AtomicBool::new(false)),
+    })
+}
+
 fn hydrate_from_cache(
     settings: &Settings,
+) -> (
+    FileIndex,
+    Option<IndexedSummary>,
+    HashMap<String, IndexRootRuntime>,
+) {
+    hydrate_from_cache_with(settings, |enabled_ids| {
+        crate::cache::load_cache(Some(enabled_ids))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn hydrate_from_cache_in_dir(
+    dir: &Path,
+    settings: &Settings,
+) -> (
+    FileIndex,
+    Option<IndexedSummary>,
+    HashMap<String, IndexRootRuntime>,
+) {
+    hydrate_from_cache_with(settings, |enabled_ids| {
+        crate::cache::load_cache_in_dir(dir, Some(enabled_ids))
+    })
+}
+
+fn hydrate_from_cache_with(
+    settings: &Settings,
+    loader: impl FnOnce(
+        &std::collections::HashSet<String>,
+    ) -> Result<(crate::cache::CacheInfo, FileIndex), String>,
 ) -> (
     FileIndex,
     Option<IndexedSummary>,
@@ -107,7 +203,7 @@ fn hydrate_from_cache(
         .map(|r| r.id.clone())
         .collect();
 
-    let (info, index) = match crate::cache::load_cache(Some(&enabled_ids)) {
+    let (info, index) = match loader(&enabled_ids) {
         Ok(v) => v,
         Err(e) => {
             // "No cached index" on first run is the common path, not an
@@ -120,10 +216,12 @@ fn hydrate_from_cache(
         }
     };
 
-    if index.len() == 0 {
-        // Cache exists but the enabled-root filter dropped every entry.
-        // Same outcome as no cache — frontend renders "No index loaded"
-        // and the user can rebuild.
+    if index.len() == 0 && index.roots.is_empty() {
+        // Cache exists but the enabled-root filter dropped every root and
+        // entry. Same outcome as no cache — frontend renders "No index loaded"
+        // and the user can rebuild. A previously indexed enabled root whose
+        // entries were all removed keeps its `RootMeta` so later incremental
+        // insertions (copy/move/rename into it) still recognize it as indexed.
         return (FileIndex::default(), None, HashMap::new());
     }
 

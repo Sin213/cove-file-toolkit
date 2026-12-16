@@ -119,7 +119,43 @@ fn win_fast_meta(path: &Path) -> Option<(u64, i64)> {
     Some((size, mtime))
 }
 
-fn is_excluded(path: &Path, excluded: &[String]) -> bool {
+pub(crate) fn path_size_mtime(path: &Path, meta: &std::fs::Metadata) -> (u64, i64) {
+    #[cfg(windows)]
+    {
+        if let Some(v) = win_fast_meta(path) {
+            return v;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    (
+        meta.len(),
+        system_time_to_epoch(meta.modified().unwrap_or(UNIX_EPOCH)),
+    )
+}
+
+/// True iff `name` matches Cove's exact private staging wrapper format:
+/// `.__cove_copy_<uuid>` or `.__cove_rename_<uuid>`. Checking UUID syntax
+/// avoids accidentally hiding unrelated user files that merely share a prefix.
+pub(crate) fn is_cove_staging_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix(".__cove_copy_") {
+        return uuid::Uuid::parse_str(rest).is_ok();
+    }
+    if let Some(rest) = name.strip_prefix(".__cove_rename_") {
+        return uuid::Uuid::parse_str(rest).is_ok();
+    }
+    false
+}
+
+/// True iff any path component is a Cove private staging wrapper directory.
+pub(crate) fn is_in_cove_staging(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        std::path::Component::Normal(name) => name.to_str().is_some_and(is_cove_staging_name),
+        _ => false,
+    })
+}
+
+pub(crate) fn is_excluded(path: &Path, excluded: &[String]) -> bool {
     if excluded.is_empty() {
         return false;
     }
@@ -132,6 +168,127 @@ fn is_excluded(path: &Path, excluded: &[String]) -> bool {
         }
     }
     false
+}
+
+pub(crate) fn is_excluded_or_staging(path: &Path, excluded: &[String]) -> bool {
+    is_in_cove_staging(path) || is_excluded(path, excluded)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WalkedEntry {
+    pub parent: String,
+    pub name: String,
+    pub size: u64,
+    pub mtime: i64,
+    pub is_dir: bool,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct SubtreeWalk {
+    pub entries: Vec<WalkedEntry>,
+    /// Directories whose `read_dir` failed (so existing strict descendants
+    /// beneath them must be preserved rather than assumed absent).
+    pub failed_dirs: Vec<String>,
+    /// Paths whose `symlink_metadata` failed with a non-`NotFound` error (so
+    /// the path itself and any existing descendants beneath it must be
+    /// preserved).
+    pub failed_subtrees: Vec<String>,
+}
+
+fn make_walked_entry(path: &Path, size: u64, mtime: i64, is_dir: bool) -> WalkedEntry {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent = path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    WalkedEntry {
+        parent,
+        name,
+        size,
+        mtime,
+        is_dir,
+    }
+}
+
+/// Incrementally walk a single affected directory (or file/symlink) using the
+/// exact exclusion, Cove staging-wrapper, non-dereferencing symlink, and
+/// metadata semantics of `walk_directories`, while tracking unreadable
+/// directories/entries so partial read failures never erase preserved rows.
+pub(crate) fn walk_subtree_entries(root_path: &Path, excluded: &[String]) -> SubtreeWalk {
+    let mut out = SubtreeWalk::default();
+    if is_excluded_or_staging(root_path, excluded) {
+        return out;
+    }
+
+    let root_meta = match std::fs::symlink_metadata(root_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(_) => {
+            out.failed_subtrees
+                .push(crate::index::normalize_index_path(&root_path.to_string_lossy()));
+            return out;
+        }
+    };
+
+    let root_is_dir = root_meta.file_type().is_dir();
+    let (size, mtime) = path_size_mtime(root_path, &root_meta);
+    out.entries
+        .push(make_walked_entry(root_path, size, mtime, root_is_dir));
+    if !root_is_dir {
+        return out;
+    }
+
+    let mut stack: Vec<PathBuf> = vec![root_path.to_path_buf()];
+    while let Some(cur_dir) = stack.pop() {
+        let iter = match std::fs::read_dir(&cur_dir) {
+            Ok(i) => i,
+            Err(_) => {
+                out.failed_dirs
+                    .push(crate::index::normalize_index_path(&cur_dir.to_string_lossy()));
+                continue;
+            }
+        };
+        let mut dir_err = false;
+        for entry_res in iter {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => {
+                    dir_err = true;
+                    continue;
+                }
+            };
+            let child_path = entry.path();
+            if is_excluded_or_staging(&child_path, excluded) {
+                continue;
+            }
+            let meta = match std::fs::symlink_metadata(&child_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    out.failed_subtrees.push(crate::index::normalize_index_path(
+                        &child_path.to_string_lossy(),
+                    ));
+                    continue;
+                }
+            };
+            let is_dir = meta.file_type().is_dir();
+            let (sz, mt) = path_size_mtime(&child_path, &meta);
+            out.entries
+                .push(make_walked_entry(&child_path, sz, mt, is_dir));
+            if is_dir {
+                stack.push(child_path);
+            }
+        }
+        if dir_err {
+            out.failed_dirs
+                .push(crate::index::normalize_index_path(&cur_dir.to_string_lossy()));
+        }
+    }
+
+    out
 }
 
 /// True if `child` is the same as `parent` or sits under it. Uses path
@@ -290,6 +447,13 @@ pub fn walk_directories(
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(|_depth, _path, _state, children| {
+                children.retain(|child| match child {
+                    Ok(entry) => entry
+                        .file_name
+                        .to_str()
+                        .is_none_or(|name| !is_cove_staging_name(name)),
+                    Err(_) => true,
+                });
                 for child in children.iter_mut() {
                     if let Ok(entry) = child {
                         entry.client_state = entry_size_mtime(entry);
@@ -314,7 +478,7 @@ pub fn walk_directories(
 
             let path = entry.path();
 
-            if is_excluded(&path, excluded) {
+            if is_excluded_or_staging(&path, excluded) {
                 continue;
             }
 
@@ -340,7 +504,7 @@ pub fn walk_directories(
 
             if last_emit.elapsed().as_millis() >= 100 {
                 let _ = app.emit(
-                    "index.progress",
+                    "index:progress",
                     ScanProgress {
                         job_id: job_id.clone(),
                         files_found: file_count.load(Ordering::Relaxed),

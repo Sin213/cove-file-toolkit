@@ -71,12 +71,19 @@
   let totalResults = $state(0);
   let currentPage = $state(0);
   const PAGE_SIZE = 250;
+  // Keep in sync with MAX_TOP_K in src-tauri/src/search.rs.
+  const RETRIEVABLE_CAP = 50_000;
+  let reachableResults = $derived(Math.min(totalResults, RETRIEVABLE_CAP));
 
   let selectedPaths = $state(new Set<string>());
   let activeIndex = $state(-1);
   let lastClickedIndex = $state(-1);
 
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let searchSeq = 0;
+  let resultsGen = 0;
+  let resetInFlight = false;
+  let loadingMore = false;
   let searchInput: HTMLInputElement | undefined = $state();
 
   let ctxMenu = $state<{ x: number; y: number; item: FileItem } | null>(null);
@@ -117,9 +124,43 @@
     return v;
   }
 
+  function invalidateSearchState() {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    searchSeq++;
+    resultsGen = 0;
+    resetInFlight = false;
+    loadingMore = false;
+  }
+
   async function doSearch(reset = true) {
-    if (idx.status !== "ready" && (idx.stats?.total ?? 0) === 0) return;
+    if (!reset && (resetInFlight || loadingMore || resultsGen === 0)) return;
+    if (reset && searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    const seq = ++searchSeq;
+    const baseGen = resultsGen;
+    if (idx.status !== "ready" && (idx.stats?.total ?? 0) === 0) {
+      if (reset) {
+        resultsGen = 0;
+        resetInFlight = false;
+        loadingMore = false;
+        results = [];
+        totalResults = 0;
+        currentPage = 0;
+        activeIndex = -1;
+        clearSelection();
+      }
+      return;
+    }
+    const targetPage = reset ? 0 : currentPage + 1;
     if (reset) {
+      resultsGen = 0;
+      resetInFlight = true;
+      loadingMore = false;
       currentPage = 0;
       activeIndex = -1;
       // A reset replaces the results array, so any prior selection now
@@ -129,20 +170,44 @@
       // Pagination (reset=false, via onLoadMore) preserves selection
       // because it only appends to the existing list.
       clearSelection();
+    } else {
+      loadingMore = true;
     }
+    const reqQuery = query;
+    const reqFilters = buildFilters();
+    const reqSort = { field: sortField, ascending: sortAsc };
     try {
       const res = await search(
-        query,
-        buildFilters(),
-        { field: sortField, ascending: sortAsc },
-        currentPage,
+        reqQuery,
+        reqFilters,
+        reqSort,
+        targetPage,
         PAGE_SIZE,
       );
-      if (reset) results = res.items;
-      else results = [...results, ...res.items];
+      if (seq !== searchSeq) return;
+      if (reset) {
+        results = res.items;
+        currentPage = res.page;
+        resultsGen = seq;
+        activeIndex = -1;
+        clearSelection();
+      } else {
+        if (resultsGen !== baseGen) return;
+        if (res.page !== targetPage) return;
+        results = [...results, ...res.items];
+        currentPage = res.page;
+      }
       totalResults = res.total;
     } catch (e) {
+      if (seq !== searchSeq) return;
       console.error("search error:", e);
+    } finally {
+      if (reset && seq === searchSeq) {
+        resetInFlight = false;
+      }
+      if (!reset && seq === searchSeq) {
+        loadingMore = false;
+      }
     }
   }
 
@@ -161,7 +226,7 @@
   }
 
   function onLoadMore() {
-    currentPage++;
+    if (resetInFlight || loadingMore || resultsGen === 0 || results.length >= reachableResults) return;
     doSearch(false);
   }
 
@@ -417,6 +482,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (confirmDialog) return;
     if (e.key === "Delete" && selectedPaths.size > 0 && document.activeElement !== searchInput) {
       e.preventDefault();
       const paths = getSelectedPaths();
@@ -494,6 +560,7 @@
         onCacheChange();
         if (results.length === 0) doSearch();
       } else if (cur === "idle" && prev !== "idle") {
+        invalidateSearchState();
         results = [];
         totalResults = 0;
         currentPage = 0;
@@ -503,26 +570,35 @@
     }
   });
 
-  onMount(async () => {
+  onMount(() => {
+    let mounted = true;
     window.addEventListener("keydown", onKey);
 
-    // Reconcile with the backend's authoritative scan state. Handles the
-    // case where the user switched away during indexing and the complete
-    // event was missed, or where the index finished before the listener
-    // was wired up.
-    await syncIndexScanState();
+    (async () => {
+      // Reconcile with the backend's authoritative scan state. Handles the
+      // case where the user switched away during indexing and the complete
+      // event was missed, or where the index finished before the listener
+      // was wired up.
+      await syncIndexScanState();
+      if (!mounted) return;
 
-    // If the index already has data (e.g. cache was loaded at boot, or another
-    // tab triggered a scan), surface results immediately.
-    if ((idx.stats?.total ?? 0) > 0 && results.length === 0) {
-      doSearch();
-    } else {
-      // Try to refresh stats in case backend has data we don't know about.
-      await refreshIndexStats();
-      if ((idx.stats?.total ?? 0) > 0) doSearch();
-    }
+      // If the index already has data (e.g. cache was loaded at boot, or another
+      // tab triggered a scan), surface results immediately.
+      if ((idx.stats?.total ?? 0) > 0 && results.length === 0) {
+        doSearch();
+      } else {
+        // Try to refresh stats in case backend has data we don't know about.
+        await refreshIndexStats();
+        if (!mounted) return;
+        if ((idx.stats?.total ?? 0) > 0 && results.length === 0) doSearch();
+      }
+    })();
 
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      mounted = false;
+      window.removeEventListener("keydown", onKey);
+      invalidateSearchState();
+    };
   });
 
   // Status bar derived values
@@ -561,6 +637,34 @@
     return [...selectedPaths];
   }
 
+  async function runConfirmedMutation(op: () => Promise<void>) {
+    confirmDialog = null;
+    let opError: unknown = null;
+    try {
+      await op();
+    } catch (e) {
+      opError = e;
+    }
+    invalidateSearchState();
+    try {
+      await refreshIndexStats();
+    } catch (e) {
+      console.error("index stats refresh error:", e);
+    }
+    await doSearch(true);
+    if (opError !== null) {
+      confirmDialog = {
+        title: "Error",
+        message: String(opError),
+        confirmLabel: "OK",
+        danger: false,
+        onConfirm: () => {
+          confirmDialog = null;
+        },
+      };
+    }
+  }
+
   function handleTrash(paths: string[]) {
     const count = paths.length;
     confirmDialog = {
@@ -568,17 +672,7 @@
       message: `Move ${count} item${count > 1 ? "s" : ""} to system trash?`,
       confirmLabel: "Move to Trash",
       danger: true,
-      onConfirm: async () => {
-        confirmDialog = null;
-        try {
-          await moveToTrash(paths);
-          for (const p of paths) selectedPaths.delete(p);
-          selectedPaths = new Set(selectedPaths);
-          doSearch();
-        } catch (e) {
-          confirmDialog = { title: "Error", message: String(e), confirmLabel: "OK", danger: false, onConfirm: () => { confirmDialog = null; } };
-        }
-      },
+      onConfirm: () => runConfirmedMutation(() => moveToTrash(paths)),
     };
   }
 
@@ -589,17 +683,7 @@
       message: `Permanently delete ${count} item${count > 1 ? "s" : ""}? This cannot be undone.`,
       confirmLabel: "Delete Permanently",
       danger: true,
-      onConfirm: async () => {
-        confirmDialog = null;
-        try {
-          await deletePermanently(paths);
-          for (const p of paths) selectedPaths.delete(p);
-          selectedPaths = new Set(selectedPaths);
-          doSearch();
-        } catch (e) {
-          confirmDialog = { title: "Error", message: String(e), confirmLabel: "OK", danger: false, onConfirm: () => { confirmDialog = null; } };
-        }
-      },
+      onConfirm: () => runConfirmedMutation(() => deletePermanently(paths)),
     };
   }
 
@@ -977,10 +1061,21 @@
   {/if}
 
   <!-- Results -->
+  <!-- Keep the live region mounted so assistive technology can announce updates. -->
+  <div
+    class:search-limit={totalResults > RETRIEVABLE_CAP}
+    data-testid="search-limit-notice"
+    role="status"
+  >
+    {#if totalResults > RETRIEVABLE_CAP}
+      Showing the first {RETRIEVABLE_CAP.toLocaleString()} of {totalResults.toLocaleString()} matches.
+      Narrow your search (more specific text or a filter) to see the rest.
+    {/if}
+  </div>
   {#if (idx.status === "ready" || (idx.stats?.total ?? 0) > 0) && results.length > 0}
     <ResultsTable
       items={results}
-      total={totalResults}
+      total={reachableResults}
       {sortField}
       {sortAsc}
       {onSort}
@@ -1394,6 +1489,14 @@
     color: var(--accent-strong);
     font-weight: 600;
     margin-right: auto;
+  }
+
+  .search-limit {
+    padding: 8px 12px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+    font-size: 12px;
   }
 
   .empty {

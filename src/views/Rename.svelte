@@ -12,6 +12,7 @@
     setAllRenameChecked,
     setRenameFiles,
   } from "../lib/selection.svelte";
+  import { refreshIndexStats } from "../lib/scanStore.svelte";
 
   interface Props {
     files: Array<{ name: string; path: string }>;
@@ -179,6 +180,7 @@
     } catch (e) {
       statusMessage = `Error: ${e}`;
     } finally {
+      await refreshIndexStats().catch(() => {});
       applying = false;
     }
   }
@@ -191,6 +193,9 @@
       canUndo = false;
     } catch (e) {
       statusMessage = `Undo error: ${e}`;
+      canUndo = false;
+    } finally {
+      await refreshIndexStats().catch(() => {});
     }
   }
 
@@ -502,7 +507,10 @@
         {applying ? "Applying…" : `Apply ${okCount}`}
       </button>
       {#if statusMessage}
-        <span class="status-msg" class:err={statusMessage.startsWith("Error")}
+        <span
+          class="status-msg"
+          class:err={statusMessage.startsWith("Error") ||
+            statusMessage.startsWith("Undo error")}
           >{statusMessage}</span
         >
       {/if}

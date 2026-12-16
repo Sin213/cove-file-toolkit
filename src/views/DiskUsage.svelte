@@ -30,6 +30,7 @@
     etaText,
     syncDiskScanState,
     refreshDiskDir,
+    refreshIndexStats,
   } from "../lib/scanStore.svelte";
 
   interface Props {
@@ -277,6 +278,7 @@
       confirmDialog = { title: "Error", message: String(e), confirmLabel: "OK", danger: false, onConfirm: () => { confirmDialog = null; } };
     } finally {
       for (const d of dirsToRefresh) await refreshDiskDir(d);
+      await refreshIndexStats().catch(() => {});
     }
   }
 
@@ -306,6 +308,8 @@
       await refreshDiskDir(dir);
     } catch (e) {
       renameModal = { path, currentName, newName, error: String(e) };
+    } finally {
+      await refreshIndexStats().catch(() => {});
     }
   }
 
@@ -325,6 +329,7 @@
           confirmDialog = { title: "Error", message: String(e), confirmLabel: "OK", danger: false, onConfirm: () => { confirmDialog = null; } };
         } finally {
           for (const d of dirs) await refreshDiskDir(d);
+          await refreshIndexStats().catch(() => {});
         }
       },
     };
@@ -346,6 +351,7 @@
           confirmDialog = { title: "Error", message: String(e), confirmLabel: "OK", danger: false, onConfirm: () => { confirmDialog = null; } };
         } finally {
           for (const d of dirs) await refreshDiskDir(d);
+          await refreshIndexStats().catch(() => {});
         }
       },
     };
