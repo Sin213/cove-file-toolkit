@@ -11,6 +11,7 @@
 - Fixed blank Search results when narrowing a deeply scrolled list.
 - Search keeps its scroll position when more pages load.
 - Restored live indexing progress by using valid Tauri event names.
+- Linux builds now disable WebKit's DMABUF renderer by default to avoid a blank window on some GPU/driver combinations. Set `WEBKIT_DISABLE_DMABUF_RENDERER` yourself (for example, to `0`) to override the default.
 
 ## Known limitations
 
